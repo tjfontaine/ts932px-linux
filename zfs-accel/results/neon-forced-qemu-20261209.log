@@ -1,0 +1,149 @@
+=== start 2026-12-09T11:53:39Z kernel 7.3.8-qnap-ts932px+ phase forced cpu: Features	: fp asimd aes pmull sha1 sha2 crc32 cpuid
+=== module neon loaded
+=== forced: raidz cycle fastest original scalar [aarch64_neon] aarch64_neonx2  | fletcher fastest scalar superscalar superscalar4 [aarch64_neon]  | sha256 cycle fastest generic armv7 neon [armv8-ce]  | blake3 cycle fastest generic [sse2] sse41 
+verify Faarch64_neon: OK
+ state: ONLINE
+  scan: scrub repaired 0B in 00:00:01 with 0 errors on Wed Dec  9 11:54:39 2026
+	NAME        STATE     READ WRITE CKSUM
+	tank        ONLINE       0     0     0
+	  raidz2-0  ONLINE       0     0     0
+	    sdb1    ONLINE       0     0     0
+	    sdc1    ONLINE       0     0     0
+	    sdd1    ONLINE       0     0     0
+	    sde1    ONLINE       0     0     0
+	    sdf1    ONLINE       0     0     0
+	    sdg1    ONLINE       0     0     0
+errors: No known data errors
+verify under 2-disk damage: OK
+ state: ONLINE
+  scan: scrub repaired 0B in 00:00:00 with 0 errors on Wed Dec  9 11:55:29 2026
+	NAME        STATE     READ WRITE CKSUM
+	tank        ONLINE       0     0     0
+	  raidz2-0  ONLINE       0     0     0
+	    sdb1    ONLINE       0     0     0
+	    sdc1    ONLINE       0     0     0
+	    sdd1    ONLINE       0     0    33
+	    sde1    ONLINE       0     0     0
+	    sdf1    ONLINE       0     0     0
+	    sdg1    ONLINE       0     0    34
+errors: No known data errors
+ state: ONLINE
+  scan: scrub repaired 0B in 00:00:00 with 0 errors on Wed Dec  9 11:55:30 2026
+	NAME        STATE     READ WRITE CKSUM
+	tank        ONLINE       0     0     0
+	  raidz2-0  ONLINE       0     0     0
+	    sdb1    ONLINE       0     0     0
+	    sdc1    ONLINE       0     0     0
+	    sdd1    ONLINE       0     0     0
+	    sde1    ONLINE       0     0     0
+	    sdf1    ONLINE       0     0     0
+	    sdg1    ONLINE       0     0     0
+errors: No known data errors
+verify with 2 disks wiped: OK
+ state: ONLINE
+  scan: scrub repaired 14.8M in 00:00:00 with 0 errors on Wed Dec  9 11:56:00 2026
+	NAME        STATE     READ WRITE CKSUM
+	tank        ONLINE       0     0     0
+	  raidz2-0  ONLINE       0     0     0
+	    sdb1    ONLINE       0     0     0
+	    sdc1    ONLINE       0     0     0
+	    sdd1    ONLINE       0     0     0
+	    sde1    ONLINE       0     0   285
+	    sdf1    ONLINE       0     0   352
+	    sdg1    ONLINE       0     0     0
+errors: No known data errors
+ state: ONLINE
+  scan: scrub repaired 0B in 00:00:00 with 0 errors on Wed Dec  9 11:56:01 2026
+	NAME        STATE     READ WRITE CKSUM
+	tank        ONLINE       0     0     0
+	  raidz2-0  ONLINE       0     0     0
+	    sdb1    ONLINE       0     0     0
+	    sdc1    ONLINE       0     0     0
+	    sdd1    ONLINE       0     0     0
+	    sde1    ONLINE       0     0     0
+	    sdf1    ONLINE       0     0     0
+	    sdg1    ONLINE       0     0     0
+errors: No known data errors
+verify Faarch64_neon: OK
+=== forced: raidz cycle fastest original scalar aarch64_neon [aarch64_neonx2]  | fletcher fastest scalar superscalar superscalar4 [aarch64_neon]  | sha256 cycle fastest generic armv7 [neon] armv8-ce  | blake3 cycle fastest generic sse2 [sse41] 
+verify Faarch64_neonx2: OK
+ state: ONLINE
+  scan: scrub repaired 0B in 00:00:01 with 0 errors on Wed Dec  9 11:57:21 2026
+	NAME        STATE     READ WRITE CKSUM
+	tank        ONLINE       0     0     0
+	  raidz2-0  ONLINE       0     0     0
+	    sdb1    ONLINE       0     0     0
+	    sdc1    ONLINE       0     0     0
+	    sdd1    ONLINE       0     0     0
+	    sde1    ONLINE       0     0     0
+	    sdf1    ONLINE       0     0     0
+	    sdg1    ONLINE       0     0     0
+errors: No known data errors
+verify under 2-disk damage: OK
+ state: ONLINE
+  scan: scrub repaired 0B in 00:00:00 with 0 errors on Wed Dec  9 11:58:12 2026
+	NAME        STATE     READ WRITE CKSUM
+	tank        ONLINE       0     0     0
+	  raidz2-0  ONLINE       0     0     0
+	    sdb1    ONLINE       0     0     0
+	    sdc1    ONLINE       0     0     0
+	    sdd1    ONLINE       0     0    34
+	    sde1    ONLINE       0     0     0
+	    sdf1    ONLINE       0     0     0
+	    sdg1    ONLINE       0     0    33
+errors: No known data errors
+ state: ONLINE
+  scan: scrub repaired 0B in 00:00:00 with 0 errors on Wed Dec  9 11:58:13 2026
+	NAME        STATE     READ WRITE CKSUM
+	tank        ONLINE       0     0     0
+	  raidz2-0  ONLINE       0     0     0
+	    sdb1    ONLINE       0     0     0
+	    sdc1    ONLINE       0     0     0
+	    sdd1    ONLINE       0     0     0
+	    sde1    ONLINE       0     0     0
+	    sdf1    ONLINE       0     0     0
+	    sdg1    ONLINE       0     0     0
+errors: No known data errors
+verify with 2 disks wiped: OK
+ state: ONLINE
+  scan: scrub repaired 49.6M in 00:00:01 with 0 errors on Wed Dec  9 11:58:42 2026
+	NAME        STATE     READ WRITE CKSUM
+	tank        ONLINE       0     0     0
+	  raidz2-0  ONLINE       0     0     0
+	    sdb1    ONLINE       0     0     0
+	    sdc1    ONLINE       0     0     0
+	    sdd1    ONLINE       0     0     0
+	    sde1    ONLINE       0     0   803
+	    sdf1    ONLINE       0     0   925
+	    sdg1    ONLINE       0     0     0
+errors: No known data errors
+ state: ONLINE
+  scan: scrub repaired 0B in 00:00:01 with 0 errors on Wed Dec  9 11:58:43 2026
+	NAME        STATE     READ WRITE CKSUM
+	tank        ONLINE       0     0     0
+	  raidz2-0  ONLINE       0     0     0
+	    sdb1    ONLINE       0     0     0
+	    sdc1    ONLINE       0     0     0
+	    sdd1    ONLINE       0     0     0
+	    sde1    ONLINE       0     0     0
+	    sdf1    ONLINE       0     0     0
+	    sdg1    ONLINE       0     0     0
+errors: No known data errors
+verify Faarch64_neonx2: OK
+=== cross-check: pool written with forced NEON, read and scrubbed by the no-NEON build
+=== module noneon loaded
+cannot open 'tank': no such pool
+verify X: OK
+ state: ONLINE
+  scan: scrub repaired 0B in 00:00:01 with 0 errors on Wed Dec  9 12:00:09 2026
+	NAME        STATE     READ WRITE CKSUM
+	tank        ONLINE       0     0     0
+	  raidz2-0  ONLINE       0     0     0
+	    sdb1    ONLINE       0     0     0
+	    sdc1    ONLINE       0     0     0
+	    sdd1    ONLINE       0     0     0
+	    sde1    ONLINE       0     0     0
+	    sdf1    ONLINE       0     0     0
+	    sdg1    ONLINE       0     0     0
+errors: No known data errors
+=== end 2026-12-09T12:00:09Z

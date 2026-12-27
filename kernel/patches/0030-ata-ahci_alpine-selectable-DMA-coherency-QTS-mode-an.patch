@@ -1,0 +1,163 @@
+From b24669635e4566d4f81ebb62ed7f1a918af36a93 Mon Sep 17 00:00:00 2001
+From: Timothy J Fontaine <tjfontaine@atxconsulting.com>
+Date: Tue, 8 Dec 2026 21:56:10 -0800
+Subject: [PATCH 30/30] ata: ahci_alpine: selectable DMA coherency (QTS mode)
+ and probe step logging
+
+QNAP's 4.2 kernel runs the SATA units I/O coherent (bind notifier in
+pci-internal-alpine.c: config 0x110 snoop override + enable, 0x220 low
+half 0x3ff, coherent DMA ops), and the units keep that snoop setting
+across a kexec from QTS. 7.3 drove them non-coherent: the unit's
+snooping reads of the command list and PRD tables can hit stale lines
+from the cacheable linear alias, the mismatch that aborted al_eth's UDMA.
+
+io_coherent selects: 0 legacy (default, unchanged), 1 snoop + coherent as
+QTS (set before the FLR, which keeps 0x110/0x220), 2 snoop off +
+non-coherent. probe_trace logs each probe step, so a wedge during probe
+shows where in a kdump's dmesg.
+---
+ drivers/ata/ahci_alpine.c | 78 ++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 76 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/ata/ahci_alpine.c b/drivers/ata/ahci_alpine.c
+index 080182a78..b00a0f1c8 100644
+--- a/drivers/ata/ahci_alpine.c
++++ b/drivers/ata/ahci_alpine.c
+@@ -10,6 +10,7 @@
+ #include <linux/bits.h>
+ #include <linux/device.h>
+ #include <linux/delay.h>
++#include <linux/dma-map-ops.h>
+ #include <linux/kernel.h>
+ #include <linux/ktime.h>
+ #include <linux/libata.h>
+@@ -43,6 +44,33 @@ module_param(sss, bool, 0444);
+ MODULE_PARM_DESC(sss,
+ 		 "Staggered spin-up and link speed-negotiation workaround, as QTS ahci.alpine_sss=1 (default true)");
+ 
++/*
++ * DMA coherency of the SATA unit. QNAP's 4.2 kernel (pci-internal-alpine.c,
++ * bind notifier) runs every internal-bus unit I/O coherent: snoop override +
++ * enable in config 0x110, 0x3ff in the low half of 0x220, coherent DMA ops.
++ * The unit keeps that snoop setting across a kexec from QTS, so mainline's
++ * non-coherent DMA against it lets the unit's snooping reads of the command
++ * list and PRD tables hit stale lines from the cacheable linear alias (what
++ * left al_eth's UDMA in ABORT). Modes:
++ *   0 = legacy: whatever the unit has, kernel non-coherent (7.3 until now)
++ *   1 = qts: snoop on, kernel coherent (as QNAP's kernel)
++ *   2 = nosnoop: snoop override/enable cleared, kernel non-coherent
++ */
++static int io_coherent;
++module_param(io_coherent, int, 0444);
++MODULE_PARM_DESC(io_coherent,
++		 "DMA coherency: 0 legacy (default), 1 snoop + coherent as QTS, 2 snoop off + non-coherent");
++
++static bool probe_trace = true;
++module_param(probe_trace, bool, 0444);
++MODULE_PARM_DESC(probe_trace, "Log each probe step (default true)");
++
++#define ptrace_step(dev, fmt, ...)					\
++	do {								\
++		if (probe_trace)					\
++			dev_info(dev, "probe: " fmt, ##__VA_ARGS__);	\
++	} while (0)
++
+ enum {
+ 	AHCI_PCI_BAR			= 5,
+ 
+@@ -190,6 +218,39 @@ static void ahci_alpine_flr(struct pci_dev *pdev)
+ 		pci_write_config_dword(pdev, regs[i], saved[i]);
+ }
+ 
++#define AL_SMCC_SNOOP			0x3	/* snoop override + snoop enable */
++
++static void ahci_alpine_setup_coherency(struct pci_dev *pdev)
++{
++	u32 smcc, app, nsmcc, napp;
++
++	pci_read_config_dword(pdev, AL_PCI_AXI_CFG_AND_CTR_0, &smcc);
++	pci_read_config_dword(pdev, AL_PCI_APP_CONTROL, &app);
++	nsmcc = smcc;
++	napp = app;
++	switch (io_coherent) {
++	case 1:
++		nsmcc = smcc | AL_SMCC_SNOOP;
++		napp = (app & ~0xffffu) | 0x3ff;
++		break;
++	case 2:
++		nsmcc = smcc & ~AL_SMCC_SNOOP;
++		break;
++	default:
++		break;
++	}
++	if (nsmcc != smcc)
++		pci_write_config_dword(pdev, AL_PCI_AXI_CFG_AND_CTR_0, nsmcc);
++	if (napp != app)
++		pci_write_config_dword(pdev, AL_PCI_APP_CONTROL, napp);
++	if (io_coherent == 1)
++		dev_assign_dma_coherent(&pdev->dev, true);
++	dev_info(&pdev->dev,
++		 "io_coherent=%d: smcc 0x%x->0x%x app 0x%x->0x%x, kernel DMA %scoherent\n",
++		 io_coherent, smcc, nsmcc, app, napp,
++		 dev_is_dma_coherent(&pdev->dev) ? "" : "non-");
++}
++
+ /* COMRESET, as al_sata_phy_reset(): DET=1 for 1 ms, then DET=0. */
+ static int ahci_alpine_phy_reset(struct ata_link *link)
+ {
+@@ -379,13 +440,20 @@ static int ahci_alpine_init_one(struct pci_dev *pdev,
+ 
+ 	ata_print_version_once(dev, DRV_VERSION);
+ 
+-	if (sss)
++	/* as QTS: the bind notifier sets coherency before the driver's FLR */
++	ahci_alpine_setup_coherency(pdev);
++
++	if (sss) {
++		ptrace_step(dev, "FLR\n");
+ 		ahci_alpine_flr(pdev);
++		ptrace_step(dev, "FLR done\n");
++	}
+ 
+ 	/* acquire resources */
+ 	rc = pcim_enable_device(pdev);
+ 	if (rc)
+ 		return rc;
++	ptrace_step(dev, "enabled\n");
+ 
+ 	/* AHCI controllers often implement SFF compatible interface.
+ 	 * Grab all PCI BARs just in case.
+@@ -456,6 +524,7 @@ static int ahci_alpine_init_one(struct pci_dev *pdev,
+ 	else
+ 		dev_info(dev, "SSS flag set, parallel bus scan disabled\n");
+ 
++	ptrace_step(dev, "interrupts (msix=%d)\n", use_msix);
+ 	rc = use_msix ? ahci_alpine_init_msix(pdev, n_ports, hpriv) : -EPERM;
+ 	if (!rc) {
+ 		hpriv->get_irq_vector = ahci_alpine_get_irq_vector;
+@@ -485,16 +554,21 @@ static int ahci_alpine_init_one(struct pci_dev *pdev,
+ 		return rc;
+ 	}
+ 
++	ptrace_step(dev, "controller reset\n");
+ 	rc = ahci_reset_controller(host);
+ 	if (rc)
+ 		return rc;
+ 
++	ptrace_step(dev, "controller init\n");
+ 	ahci_init_controller(host);
+ 	ahci_print_info(host, "SATA");
+ 
+ 	pci_set_master(pdev);
+ 
+-	return ahci_host_activate(host, &ahci_alpine_sht);
++	ptrace_step(dev, "activate\n");
++	rc = ahci_host_activate(host, &ahci_alpine_sht);
++	ptrace_step(dev, "activated (%d)\n", rc);
++	return rc;
+ }
+ 
+ static const struct pci_device_id ahci_alpine_pci_tbl[] = {
+-- 
+2.47.3
+

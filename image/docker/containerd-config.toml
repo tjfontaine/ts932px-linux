@@ -1,0 +1,9 @@
+# containerd for dockerd on the TS-932PX (started by ts-services before dockerd; no systemd).
+# State and content live under /var/lib/containerd (ts-state, bind-mounted by ts-services).
+version = 3
+root = "/var/lib/containerd"
+state = "/run/containerd"
+[grpc]
+  address = "/run/containerd/containerd.sock"
+[metrics]
+  address = "127.0.0.1:1338"

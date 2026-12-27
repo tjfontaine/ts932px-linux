@@ -1,0 +1,335 @@
+From 8fd3cdeba1dbe1111315b0bf85b9752bb47dc662 Mon Sep 17 00:00:00 2001
+From: Timothy J Fontaine <tjfontaine@atxconsulting.com>
+Date: Mon, 7 Dec 2026 21:33:37 -0800
+Subject: [PATCH 14/20] ata: ahci_alpine: port the QTS staggered spin-up
+ workaround (alpine_sss)
+
+QTS boots with ahci.alpine_sss=1 built into its command line. With it,
+the vendor kernel FLRs the SATA unit before probe (keeping the unit
+adapter's vendor config registers), forces CAP.SSS (spin-up per port,
+serial bus scan), and replaces the COMRESET in sata_link_hardreset()
+with al_sata_link_hardreset(): COMRESET repeatedly, up to 100 times,
+until SStatus shows a 6 Gbps link.
+
+Port this into ahci_alpine behind a 'sss' module parameter that
+defaults to on, like QTS. Differences from the vendor code:
+- the reset loop lives in the driver's own hardreset (ahci_do_hardreset
+  with the vendor link reset) instead of a hook in libata-core;
+- links with a speed limit (libata.force, EH speed-down) use the
+  standard hardreset, since the loop only aims for 6 Gbps;
+- empty ports are not put into listen mode (vendor
+  al_ahci_port_stop()/ahci_power_down()), they stay as mainline leaves
+  them;
+- the vendor disables sata_set_spd() for every controller on Alpine;
+  that is not carried over;
+- ATA_HOST_PARALLEL_SCAN follows CAP.SSS and ahci.ignore_sss as in
+  ahci.c.
+
+Signed-off-by: Timothy J Fontaine <tjfontaine@atxconsulting.com>
+---
+ drivers/ata/ahci_alpine.c | 250 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 250 insertions(+)
+
+diff --git a/drivers/ata/ahci_alpine.c b/drivers/ata/ahci_alpine.c
+index 4cd0dcd8c..7d16d70bb 100644
+--- a/drivers/ata/ahci_alpine.c
++++ b/drivers/ata/ahci_alpine.c
+@@ -9,7 +9,9 @@
+ 
+ #include <linux/bits.h>
+ #include <linux/device.h>
++#include <linux/delay.h>
+ #include <linux/kernel.h>
++#include <linux/ktime.h>
+ #include <linux/libata.h>
+ #include <linux/module.h>
+ #include <linux/msi.h>
+@@ -25,9 +27,38 @@ module_param(use_msix, bool, 0444);
+ MODULE_PARM_DESC(use_msix,
+ 		 "Use per-port MSI-X vectors (default true); false forces legacy INTx");
+ 
++/*
++ * Staggered spin-up workaround, the equivalent of QNAP's "ahci.alpine_sss=1"
++ * (built into the QTS kernel command line, so on by default there). When
++ * enabled the driver:
++ *  - FLRs the SATA unit before enabling it, keeping the unit adapter's
++ *    vendor-specific config registers across the reset;
++ *  - advertises CAP.SSS, so ports are spun up (PxCMD.SUD) one at a time and
++ *    the bus is scanned serially;
++ *  - replaces the COMRESET in hardreset with the vendor sequence that
++ *    re-issues COMRESET until the link negotiates 6 Gbps (up to 100 tries).
++ */
++static bool sss = true;
++module_param(sss, bool, 0444);
++MODULE_PARM_DESC(sss,
++		 "Staggered spin-up and link speed-negotiation workaround, as QTS ahci.alpine_sss=1 (default true)");
++
+ enum {
+ 	AHCI_PCI_BAR			= 5,
+ 
++	/* Vendor SSS workaround: COMRESET tries and per-try poll window. */
++	AL_AHCI_SPEED_AN_TRIES		= 100,
++	AL_SPEED_NEG_TIME_USEC		= 190,
++
++	/* Unit adapter config registers kept across FLR (vendor HAL list). */
++	AL_PCI_AXI_CFG_AND_CTR_0	= 0x110,
++	AL_ADAPTER_SMCC_CONF_2		= 0x114,
++	AL_PCI_AXI_CFG_AND_CTR_1	= 0x130,
++	AL_PCI_AXI_CFG_AND_CTR_2	= 0x150,
++	AL_PCI_AXI_CFG_AND_CTR_3	= 0x170,
++	AL_PCI_APP_CONTROL		= 0x220,
++	AL_PCI_VF_BASE_ADDRESS_0	= 0x324,
++
+ 	/* MSI-X entries 0-2 are reserved. */
+ 	AL_INT_MSIX_RX_COMPLETION_START	= 3,
+ 
+@@ -123,6 +154,207 @@ static irqreturn_t ahci_alpine_irq_handler(int irq, void *dev_instance)
+ 	return IRQ_HANDLED;
+ }
+ 
++/*
++ * Function-level reset of the SATA unit, as QTS does with alpine_sss=1
++ * (al_ahci_flr() / al_pcie_perform_flr()). The vendor HAL keeps these
++ * config dwords across the reset; the standard header ones are also restored
++ * by the PCI core, the unit adapter ones (AXI, APP_CONTROL, SMCC) only here.
++ * Called from probe, with the device lock held.
++ */
++static void ahci_alpine_flr(struct pci_dev *pdev)
++{
++	static const u16 regs[] = {
++		PCI_COMMAND, PCI_CACHE_LINE_SIZE,
++		PCI_BASE_ADDRESS_0, PCI_BASE_ADDRESS_1,
++		PCI_BASE_ADDRESS_2, PCI_BASE_ADDRESS_3,
++		PCI_BASE_ADDRESS_4, PCI_BASE_ADDRESS_5,
++		AL_PCI_AXI_CFG_AND_CTR_0, AL_PCI_AXI_CFG_AND_CTR_1,
++		AL_PCI_AXI_CFG_AND_CTR_2, AL_PCI_AXI_CFG_AND_CTR_3,
++		AL_PCI_APP_CONTROL, AL_PCI_VF_BASE_ADDRESS_0,
++		AL_ADAPTER_SMCC_CONF_2,
++	};
++	u32 saved[ARRAY_SIZE(regs)];
++	int i, rc;
++
++	for (i = 0; i < ARRAY_SIZE(regs); i++)
++		pci_read_config_dword(pdev, regs[i], &saved[i]);
++
++	rc = pci_reset_function_locked(pdev);
++	if (rc) {
++		dev_info(&pdev->dev, "FLR not done (%d), continuing\n", rc);
++		return;
++	}
++	udelay(1000);
++
++	for (i = 0; i < ARRAY_SIZE(regs); i++)
++		pci_write_config_dword(pdev, regs[i], saved[i]);
++}
++
++/* COMRESET, as al_sata_phy_reset(): DET=1 for 1 ms, then DET=0. */
++static int ahci_alpine_phy_reset(struct ata_link *link)
++{
++	u32 scontrol;
++	int rc;
++
++	rc = sata_scr_read(link, SCR_CONTROL, &scontrol);
++	if (rc)
++		return rc;
++	scontrol = (scontrol & 0x0f0) | 0x301;
++	rc = sata_scr_write_flush(link, SCR_CONTROL, scontrol);
++	if (rc)
++		return rc;
++	ata_msleep(link->ap, 1);
++	scontrol = (scontrol & 0x0f0) | 0x300;
++	return sata_scr_write_flush(link, SCR_CONTROL, scontrol);
++}
++
++/*
++ * Port of the vendor al_sata_link_hardreset() with the CONFIG_MACH_QNAPTS
++ * variant QTS ships: spin the port up, then COMRESET until SStatus shows a
++ * 6 Gbps link. The first poll never counts (QTS always issues at least one
++ * COMRESET); a present device that reports no speed ends the loop ("SSS WA
++ * failed"); 1.5 or 3 Gbps is retried, and accepted after the last try. A
++ * port that shows no device for more than ten polls is left offline.
++ *
++ * Returns 0 with *online set when a device is present and ready, 0 with
++ * *online clear for an empty port, or -errno.
++ */
++static int ahci_alpine_sss_link_hardreset(struct ata_link *link,
++					  const unsigned int *timing,
++					  unsigned long deadline, bool *online)
++{
++	struct ata_port *ap = link->ap;
++	void __iomem *port_mmio = ahci_port_base(ap);
++	int i, rc, det_wait = 0;
++	ktime_t start;
++	u32 sstatus = 0, serror, cmd;
++
++	*online = false;
++
++	/* ahci_power_up(): spin up (CAP.SSS is forced) and wake the link */
++	cmd = readl(port_mmio + PORT_CMD) & ~PORT_CMD_ICC_MASK;
++	cmd |= PORT_CMD_SPIN_UP;
++	writel(cmd, port_mmio + PORT_CMD);
++	writel(cmd | PORT_CMD_ICC_ACTIVE, port_mmio + PORT_CMD);
++
++	udelay(10);
++	start = ktime_get();
++	for (i = 0; i < AL_AHCI_SPEED_AN_TRIES; i++) {
++		do {
++			udelay(10);
++			rc = sata_scr_read(link, SCR_STATUS, &sstatus);
++			if (rc)
++				return rc;
++			if (!(sstatus & 0x1)) {
++				if (++det_wait > 10) {
++					ata_link_dbg(link,
++						     "no device, SStatus 0x%x\n",
++						     sstatus);
++					return 0;
++				}
++				start = ktime_get();
++			}
++			if (sstatus & 0xf0)
++				break;
++		} while (ktime_us_delta(ktime_get(), start) <=
++			 AL_SPEED_NEG_TIME_USEC);
++
++		if ((sstatus & 0xf1) && i > 0) {
++			if ((sstatus & 0xf0) == 0x30) {
++				ata_link_dbg(link, "6 Gbps after %lld us\n",
++					     ktime_us_delta(ktime_get(), start));
++				break;
++			}
++			if (!(sstatus & 0xf0)) {
++				ata_link_warn(link,
++					      "SSS WA failed, SStatus 0x%x\n",
++					      sstatus);
++				break;
++			}
++		}
++
++		rc = ahci_alpine_phy_reset(link);
++		if (rc)
++			return rc;
++		rc = sata_scr_write_flush(link, SCR_ERROR, 0xffffffff);
++		if (rc)
++			return rc;
++		start = ktime_get();
++	}
++	if (i > 1)
++		ata_link_warn(link, "PHY hardreset repeated %d times\n", i);
++
++	if (!(sstatus & 0x3))
++		return 0;
++
++	rc = sata_link_debounce(link, timing, deadline);
++	if (rc)
++		return rc;
++	if (!sata_scr_read(link, SCR_ERROR, &serror))
++		sata_scr_write(link, SCR_ERROR, serror);
++	if (ata_link_offline(link))
++		return 0;
++
++	/* Link is online. From this point, -ENODEV too is an error. */
++	*online = true;
++	rc = ata_wait_after_reset(link, deadline, ahci_check_ready);
++	if (rc && rc != -EAGAIN)
++		*online = false;
++	return rc;
++}
++
++/*
++ * ahci_do_hardreset() with the vendor link reset. Links whose speed is
++ * limited (libata.force, or EH slowing a failing link down) get the
++ * standard reset: the vendor loop only knows how to aim for 6 Gbps.
++ */
++static int ahci_alpine_hardreset(struct ata_link *link, unsigned int *class,
++				 unsigned long deadline)
++{
++	const unsigned int *timing = sata_ehc_deb_timing(&link->eh_context);
++	struct ata_port *ap = link->ap;
++	struct ahci_port_priv *pp = ap->private_data;
++	struct ahci_host_priv *hpriv = ap->host->private_data;
++	void __iomem *port_mmio = ahci_port_base(ap);
++	u8 *d2h_fis = pp->rx_fis + RX_FIS_D2H_REG;
++	struct ata_taskfile tf;
++	bool online;
++	u32 tmp;
++	int rc;
++
++	if (link->sata_spd_limit != UINT_MAX)
++		return ahci_do_hardreset(link, class, deadline, &online);
++
++	hpriv->stop_engine(ap);
++
++	/* clear D2H reception area to properly wait for D2H FIS */
++	ata_tf_init(link->device, &tf);
++	tf.status = ATA_BUSY;
++	ata_tf_to_fis(&tf, 0, 0, d2h_fis);
++
++	/* ahci_port_clear_pending_irq() */
++	tmp = readl(port_mmio + PORT_SCR_ERR);
++	writel(tmp, port_mmio + PORT_SCR_ERR);
++	tmp = readl(port_mmio + PORT_IRQ_STAT);
++	if (tmp)
++		writel(tmp, port_mmio + PORT_IRQ_STAT);
++	writel(1 << ap->port_no, hpriv->mmio + HOST_IRQ_STAT);
++
++	rc = ahci_alpine_sss_link_hardreset(link, timing, deadline, &online);
++
++	hpriv->start_engine(ap);
++
++	if (online)
++		*class = ahci_dev_classify(ap);
++
++	return rc;
++}
++
++static struct ata_port_operations ahci_alpine_sss_ops = {
++	.inherits		= &ahci_ops,
++	.reset.hardreset	= ahci_alpine_hardreset,
++};
++
+ static const struct ata_port_info ahci_alpine_ata_port_info = {
+ 	AHCI_HFLAGS(AHCI_HFLAG_NO_PMP | AHCI_HFLAG_MULTI_MSI),
+ 	.flags = AHCI_FLAG_COMMON,
+@@ -147,6 +379,9 @@ static int ahci_alpine_init_one(struct pci_dev *pdev,
+ 
+ 	ata_print_version_once(dev, DRV_VERSION);
+ 
++	if (sss)
++		ahci_alpine_flr(pdev);
++
+ 	/* acquire resources */
+ 	rc = pcim_enable_device(pdev);
+ 	if (rc)
+@@ -178,6 +413,16 @@ static int ahci_alpine_init_one(struct pci_dev *pdev,
+ 	/* save initial config */
+ 	ahci_save_initial_config(dev, hpriv);
+ 
++	/*
++	 * Force CAP.SSS, as QTS does with alpine_sss=1 (vendor libahci ORs it
++	 * into both values; saved_cap is written back after controller reset).
++	 */
++	if (sss) {
++		hpriv->cap |= HOST_CAP_SSS;
++		hpriv->saved_cap |= HOST_CAP_SSS;
++		pi.port_ops = &ahci_alpine_sss_ops;
++	}
++
+ 	/* prepare host */
+ 	if (hpriv->cap & HOST_CAP_NCQ)
+ 		pi.flags |= ATA_FLAG_NCQ;
+@@ -190,6 +435,11 @@ static int ahci_alpine_init_one(struct pci_dev *pdev,
+ 		return -ENOMEM;
+ 	host->private_data = hpriv;
+ 
++	if (!(hpriv->cap & HOST_CAP_SSS) || ahci_ignore_sss)
++		host->flags |= ATA_HOST_PARALLEL_SCAN;
++	else
++		dev_info(dev, "SSS flag set, parallel bus scan disabled\n");
++
+ 	rc = use_msix ? ahci_alpine_init_msix(pdev, n_ports, hpriv) : -EPERM;
+ 	if (!rc) {
+ 		hpriv->get_irq_vector = ahci_alpine_get_irq_vector;
+-- 
+2.47.3
+

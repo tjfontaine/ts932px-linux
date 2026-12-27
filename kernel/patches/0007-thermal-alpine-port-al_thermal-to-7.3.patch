@@ -1,0 +1,142 @@
+From 05c5f89d29e93f91916b4a9548a7fa8d464e1ccc Mon Sep 17 00:00:00 2001
+From: Timothy J Fontaine <tjfontaine@atxconsulting.com>
+Date: Mon, 7 Dec 2026 20:51:26 -0800
+Subject: [PATCH 07/20] thermal: alpine: port al_thermal to 7.3
+
+Forward-port the imported al_thermal driver:
+
+ - include the in-tree thermal_hwmon.h and use
+   devm_thermal_add_hwmon_sysfs() instead of declaring the internal
+   thermal_add_hwmon_sysfs()/thermal_remove_hwmon_sysfs() by hand,
+ - .remove no longer unregisters the zone: it is registered with
+   devm_thermal_of_zone_register(), so the old code unregistered it
+   twice on unbind,
+ - report the temperature as plain millidegrees. QNAP's code returned
+   100000 + T for T >= 100 C, which made a 120 C reading look like
+   100.12 C and kept the 105 C critical trip from ever firing,
+ - check and release the PBS node/mapping lookup,
+ - const thermal_zone_device_ops, DEFINE_SIMPLE_DEV_PM_OPS/pm_sleep_ptr,
+   drop .owner and of_match_ptr().
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/thermal/alpine/al_thermal_main.c | 43 +++++++++++-------------
+ 1 file changed, 20 insertions(+), 23 deletions(-)
+
+diff --git a/drivers/thermal/alpine/al_thermal_main.c b/drivers/thermal/alpine/al_thermal_main.c
+index 4a5b35fe9..4ac6c499c 100644
+--- a/drivers/thermal/alpine/al_thermal_main.c
++++ b/drivers/thermal/alpine/al_thermal_main.c
+@@ -22,12 +22,10 @@
+ #include <linux/of_address.h>
+ 
+ #include "al_hal_thermal_sensor.h"
++#include "../thermal_hwmon.h"
+ 
+ #define TIMEOUT_MS	1000
+ 
+-int thermal_add_hwmon_sysfs(struct thermal_zone_device *tz);
+-void thermal_remove_hwmon_sysfs(struct thermal_zone_device *tz);
+-
+ struct al_thermal_dev {
+ 	struct al_thermal_sensor_handle handle;
+ };
+@@ -54,7 +52,7 @@ static inline int thermal_enable(
+ 	return 0;
+ }
+ 
+-static inline int thermal_get_temp(struct thermal_zone_device *thermal, int *temp)
++static int thermal_get_temp(struct thermal_zone_device *thermal, int *temp)
+ {
+ 	struct al_thermal_dev *al_dev = thermal_zone_device_priv(thermal);
+ 	int timeout;
+@@ -72,21 +70,20 @@ static inline int thermal_get_temp(struct thermal_zone_device *thermal, int *tem
+ 	}
+ 
+ 	temp1 = al_thermal_sensor_readout_get(&al_dev->handle);
+-	// when temperature >= 100, alway return 100, but can get real temp with last three digits
+-	// cat /sys/class/thermal/thermal_zone0/temp
+-	if ( temp1 >= 100 )
+-		*temp = 100000 + temp1;
+-	else
+-		*temp = 1000 * temp1;
++	/*
++	 * QNAP's kernel reported 100000 + T for T >= 100 C (so its UI showed
++	 * "100"), which also kept any trip point above 100 C from firing.
++	 * Report plain millidegrees.
++	 */
++	*temp = 1000 * temp1;
+ 
+ 	return 0;
+ }
+ 
+-static struct thermal_zone_device_ops ops = {
++static const struct thermal_zone_device_ops ops = {
+ 	.get_temp = thermal_get_temp,
+ };
+ 
+-#ifdef CONFIG_PM
+ static int al_thermal_suspend(struct device *dev)
+ {
+ 	struct platform_device *pdev = to_platform_device(dev);
+@@ -119,10 +116,9 @@ static int al_thermal_resume(struct device *dev)
+ 
+ 	return 0;
+ }
+-#endif
+ 
+-static SIMPLE_DEV_PM_OPS(al_thermal_pm_ops, al_thermal_suspend,
+-		al_thermal_resume);
++static DEFINE_SIMPLE_DEV_PM_OPS(al_thermal_pm_ops, al_thermal_suspend,
++				al_thermal_resume);
+ 
+ static int al_thermal_probe(struct platform_device *pdev)
+ {
+@@ -153,6 +149,11 @@ static int al_thermal_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	pbs_reg_base = of_iomap(np, 0);
++	of_node_put(np);
++	if (!pbs_reg_base) {
++		pr_err("%s: cannot map PBS registers\n", __func__);
++		return -ENOMEM;
++	}
+ 
+ 	al_dev = devm_kzalloc(&pdev->dev, sizeof(*al_dev), GFP_KERNEL);
+ 	if (!al_dev) {
+@@ -188,7 +189,7 @@ static int al_thermal_probe(struct platform_device *pdev)
+ 		return err;
+ 	}
+ 
+-	if (thermal_add_hwmon_sysfs(al_thermal) < 0)
++	if (devm_thermal_add_hwmon_sysfs(&pdev->dev, al_thermal) < 0)
+ 		pr_warn("%s: could not add hwmon sysfs\n", __func__);
+ 
+ 	platform_set_drvdata(pdev, al_thermal);
+@@ -204,10 +205,7 @@ static void al_thermal_exit(struct platform_device *pdev)
+ 	struct thermal_zone_device *al_thermal = platform_get_drvdata(pdev);
+ 	struct al_thermal_dev *al_dev = thermal_zone_device_priv(al_thermal);
+ 
+-	thermal_remove_hwmon_sysfs(al_thermal);
+-	thermal_zone_device_unregister(al_thermal);
+-	platform_set_drvdata(pdev, NULL);
+-
++	/* zone and hwmon are devm-managed and go away after this returns */
+ 	al_thermal_sensor_enable_set(&al_dev->handle, 0);
+ }
+ 
+@@ -222,9 +220,8 @@ static struct platform_driver al_thermal_driver = {
+ 	.remove = al_thermal_exit,
+ 	.driver = {
+ 		.name = "al_thermal",
+-		.owner = THIS_MODULE,
+-		.pm = &al_thermal_pm_ops,
+-		.of_match_table = of_match_ptr(al_thermal_id_table),
++		.pm = pm_sleep_ptr(&al_thermal_pm_ops),
++		.of_match_table = al_thermal_id_table,
+ 	},
+ };
+ 
+-- 
+2.47.3
+

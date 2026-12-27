@@ -1,0 +1,7 @@
+#!/bin/sh
+# No power-off on the TS-932PX: the MCU power-off cannot be undone without someone at the box.
+# poweroff and halt restart instead. (busybox ash runs its own applets first, so a plain
+# `poweroff` in a shell signals PID 1 instead, which also restarts: see ts-init.)
+# (the kernel does the same unless qnap_mcu.allow_poweroff=1).
+echo "poweroff/halt are restarts on this box (nobody can power it back on remotely)" >&2
+exec /usr/bin/busybox reboot -f

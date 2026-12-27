@@ -1,0 +1,106 @@
+#!/bin/sh
+# ts-install <image.erofs> <sha256>: first install of the A/B system on the SSD that holds the log
+# partition. Runs ON THE BOX in the initramfs (busybox), using the image's own tools (sgdisk,
+# mkfs.ext4, blockdev) through a chroot into the image, which tools/ts-install loop-mounts at
+# /run/inst. Idempotent: an SSD already partitioned this way is not partitioned again.
+#
+# Layout (sectors of 512 B; see the logbook, "SSD layout"). Partitions 1, 2, 4, 5 are QTS's md
+# members and are only checked, never changed. Partition 3 keeps its start and GUID (the log
+# region at 512-856 MiB inside it is unchanged) and shrinks to 1 GiB; the new partitions follow:
+#   3  primary   3145728 -  5242879   1 GiB   log region (unchanged start/GUID)
+#   6  ts-boot   5242880 -  6291455 512 MiB   ext4: slot record, per-slot kernel/initramfs
+#   7  ts-sys-a  6291456 - 14680063   4 GiB   erofs image, slot A
+#   8  ts-sys-b 14680064 - 23068671   4 GiB   erofs image, slot B
+#   9  ts-state 23068672 - 39845887   8 GiB   ext4: host keys, logs, local state
+#   free from 39845888 to 1936762879 (~905 GiB), left for later (ZFS roles: TJ decides with the pool)
+set -eu
+IMG=${1:?image}; SUM=${2:?sha256}
+I=/run/inst
+die() { echo "ts-install: ABORT: $*" >&2; exit 1; }
+# however it ends (sgdisk failing under set -e included), the disk logger resumes (review finding 12)
+trap 'rm -f /run/disklog.pause' EXIT
+say() { echo "[ts-install $(cut -d' ' -f1 /proc/uptime)] $*" | tee -a /run/boot.log > /dev/kmsg; }
+# the image's tools are under /usr/sbin; an SSH session's PATH (dropbear: /usr/bin:/bin) lacks it
+X() { chroot $I /usr/bin/env PATH=/usr/sbin:/usr/bin:/sbin:/bin "$@"; }
+ismnt() { grep -q " $1 " /proc/mounts; }        # the initramfs busybox has no mountpoint applet
+LOGGUID=C93D9E8C-4F21-4324-86BB-FF1171047550
+
+[ "$(sha256sum "$IMG" | cut -d' ' -f1)" = "$SUM" ] || die "image checksum"
+[ -x $I/usr/sbin/sgdisk ] || die "image not mounted at $I"
+for m in dev proc sys; do ismnt $I/$m || mount --bind /$m $I/$m; done
+ismnt $I/tmp || mount -t tmpfs tmpfs $I/tmp      # the image is read-only: scratch space for the chroot
+LOGDEV=$(cat /run/logdev) || die "no log disk found by the initramfs"
+case $LOGDEV in /dev/sd[a-z]3) DISK=${LOGDEV%3} ;; *) die "log partition $LOGDEV is not partition 3" ;; esac
+grep -q CT1000BX500 /sys/block/${DISK#/dev/}/device/model || die "$DISK is not the expected SSD model"
+[ "$(cat /sys/block/${DISK#/dev/}/size)" = 1953525168 ] || die "$DISK size differs"
+X sgdisk -i 3 $DISK | grep -q "unique GUID: $LOGGUID" || die "partition 3 of $DISK is not the log partition"
+
+# QTS's partitions must be exactly as recorded (2026-12-08, sgdisk -p under QTS).
+P=$(X sgdisk -p $DISK | awk '$1 ~ /^[0-9]+$/ {print $1":"$2":"$3}' | tr '\n' ' ')
+echo "$P" | grep -q '1:40:1060289 2:1060296:2120579 ' || die "partitions 1-2 differ: $P"
+echo "$P" | grep -q '4:1936762888:1937840624 5:1937840632:1953503999' || die "partitions 4-5 differ: $P"
+rm -f $I/tmp/gpt.bin; X sgdisk --backup=/tmp/gpt.bin $DISK >/dev/null
+[ -s $I/tmp/gpt.bin ] || die "GPT backup failed"     # sgdisk exits 0 even when it cannot write the file
+[ -s /run/gpt-before.bin ] || cp $I/tmp/gpt.bin /run/gpt-before.bin   # keep the first (pre-install) backup
+say "GPT of $DISK before: $P (backup /run/gpt-before.bin)"
+# GPT_ONLY=1: stop here, so tools/ts-install copies the backup off the box before anything is
+# written (it used to sit in tmpfs until the end; review finding 12).
+[ "${GPT_ONLY:-0}" = 1 ] && exit 0
+
+want='3:3145728:5242879 4:1936762888:1937840624 5:1937840632:1953503999 6:5242880:6291455 7:6291456:14680063 8:14680064:23068671 9:23068672:39845887'
+if echo "$P" | grep -q '3:3145728:1936762879' && ! echo "$P" | grep -qE '(^| )[6-9]:'; then
+  touch /run/disklog.pause; sleep 12      # let an in-flight log write finish; nothing else opens the disk
+  X sgdisk -d 3 -n 3:3145728:5242879 -t 3:0700 -c 3:primary -u 3:$LOGGUID \
+    -n 6:5242880:6291455 -t 6:8300 -c 6:ts-boot \
+    -n 7:6291456:14680063 -t 7:8300 -c 7:ts-sys-a \
+    -n 8:14680064:23068671 -t 8:8300 -c 8:ts-sys-b \
+    -n 9:23068672:39845887 -t 9:8300 -c 9:ts-state $DISK
+  X blockdev --rereadpt $DISK || die "partition re-read failed (GPT written; reboot to see it)"
+  rm -f /run/disklog.pause
+  say "partitioned $DISK: $(X sgdisk -p $DISK | awk '$1 ~ /^[0-9]+$/ {print $1":"$2":"$3":"$7}' | tr '\n' ' ')"
+fi
+P=$(X sgdisk -p $DISK | awk '$1 ~ /^[0-9]+$/ {print $1":"$2":"$3}' | tr '\n' ' ')
+for w in $want; do echo " $P" | grep -q " $w " || echo " $P " | grep -q " $w " || die "layout check: $w missing in $P"; done
+X sgdisk -i 3 $DISK | grep -q "unique GUID: $LOGGUID" || die "log partition GUID changed"
+mdev -s 2>/dev/null || true
+for n in 6 7 8 9; do [ -b $DISK$n ] || die "$DISK$n missing after re-read"; done
+B=${DISK}6; A=${DISK}7; ST=${DISK}9
+
+# Filesystems: ts-boot stays plain (no 64bit, metadata_csum or orphan_file) so QTS 4.2's kernel and
+# U-Boot 2015.07 can read it later. Only made if the partition has no filesystem yet.
+# blkid: exit 2 = no filesystem found; any other failure must not read as "empty" and re-mkfs
+# a partition that holds the slot record or the state (review finding 12).
+fs() { rc=0; t=$(X blkid -o value -s TYPE "$1" 2>/dev/null) || rc=$?
+  case $rc in 0) echo "${t:-none}" ;; 2) echo none ;; *) echo "error$rc" ;; esac; }
+for p in "$B:ts-boot" "$ST:ts-state"; do
+  d=${p%%:*}; t=$(fs $d)
+  case $t in error*) die "blkid $d failed ($t): not making a filesystem" ;; esac
+  [ "$t" = none ] || continue
+  if [ $d = $B ]; then X mkfs.ext4 -q -L ts-boot -O ^64bit,^metadata_csum,^metadata_csum_seed,^orphan_file -E lazy_itable_init=0,lazy_journal_init=0 $B
+  else X mkfs.ext4 -q -L ts-state -E lazy_itable_init=0,lazy_journal_init=0 $ST; fi
+done
+say "filesystems: ts-boot $(fs $B), ts-state $(fs $ST)"
+
+# Slot A: the image, read back, and its boot files; the record puts A on trial (no good slot yet:
+# if A fails its health check, the next boot stays in the initramfs).
+# A box that already has a good slot is updated with ts-push (ts-update), never re-installed: this
+# would overwrite slot A and could leave a bad image recorded as good (review finding 1).
+mkdir -p /run/ts/b; ismnt /run/ts/b || mount -t ext4 $B /run/ts/b
+if [ -f /run/ts/b/slot.env ]; then
+  G=$(sh /sbin/ts-slot show /run/ts/b/slot.env | sed -n 's/^GOOD=//p')
+  [ -z "$G" ] || { umount /run/ts/b; die "slot $G is already good: use ts-push (or ts-reinstall) instead"; }
+fi
+size=$(stat -c %s "$IMG")
+dd if="$IMG" of=$A bs=1M conv=fsync 2>/dev/null
+echo 3 > /proc/sys/vm/drop_caches
+[ "$(head -c "$size" $A | sha256sum | cut -d' ' -f1)" = "$SUM" ] || die "read-back of slot A differs"
+VER=$(cat $I/usr/lib/ts932px/VERSION)
+mkdir -p /run/ts/b/a && cp -a $I/boot/. /run/ts/b/a/
+sh /sbin/ts-slot init /run/ts/b/slot.env
+sh /sbin/ts-slot set-trial /run/ts/b/slot.env a 2 "$VER"
+# keep the very first backup (the GPT before the A/B layout existed); later runs add dated copies
+[ -e /run/ts/b/gpt-before-install.bin ] && cp /run/gpt-before.bin /run/ts/b/gpt-$(date +%Y%m%dT%H%M%S).bin ||
+  cp /run/gpt-before.bin /run/ts/b/gpt-before-install.bin
+sh /sbin/ts-slot show /run/ts/b/slot.env
+sync; umount /run/ts/b
+say "installed $VER into slot A (trial, 2 tries); next boot tries it"

@@ -1,0 +1,66 @@
+From 0f345f27aa5cd120234d709f7121a098938b6252 Mon Sep 17 00:00:00 2001
+From: Timothy J Fontaine <tjfontaine@atxconsulting.com>
+Date: Mon, 7 Dec 2026 21:58:38 -0800
+Subject: [PATCH] kexec: release the QNAP external PCIe reset (GPIO 38) before
+ the jump
+
+QTS's kernel_restart_prepare() ends with al_nas_do_pcie_reset(), which holds GPIO 38 low
+and never releases it. pcie_release=1 (default) drives it high and waits 200 ms after
+machine_shutdown(), so the new kernel finds the external PCIe devices out of reset.
+---
+ kernel/kexec_core.c | 32 ++++++++++++++++++++++++++++++++
+ 1 file changed, 32 insertions(+)
+
+diff --git a/kernel/kexec_core.c b/kernel/kexec_core.c
+index 82d707b..5998e13 100644
+--- a/kernel/kexec_core.c
++++ b/kernel/kexec_core.c
+@@ -657,6 +657,37 @@ int kexec_load_disabled;
+  * Move into place and start executing a preloaded standalone
+  * executable.  If nothing was preloaded return an error.
+  */
++/*
++ * QTS's kernel_restart_prepare() ends with al_nas_do_pcie_reset(), which drives GPIO 38
++ * (PERST# of the external PCIe ports: the bay-5 AHCI, the ASM1806 switch with both RTL8125
++ * NICs and the Etron xHCI) low for 5 s and never releases it, because a real restart resets
++ * the SoC anyway. A kexec'd kernel would find those devices still held in reset, so release
++ * the line just before the jump. pcie_release=0 skips this.
++ */
++#include <linux/gpio.h>
++#include <linux/delay.h>
++static int pcie_release = 1;
++module_param(pcie_release, int, 0644);
++MODULE_PARM_DESC(pcie_release, "Release the external PCIe reset (GPIO 38) before the jump (default = 1)");
++#define QNAP_PCIE_RESET_GPIO 38
++
++static void kexec_release_pcie_reset(void)
++{
++	struct gpio_desc *d;
++
++	if (!pcie_release)
++		return;
++	d = gpio_to_desc(QNAP_PCIE_RESET_GPIO);
++	if (!d) {
++		pr_emerg("kexec: GPIO %d not found; PCIe reset not released\n", QNAP_PCIE_RESET_GPIO);
++		return;
++	}
++	pr_emerg("kexec: PCIe reset GPIO %d was %d; releasing\n", QNAP_PCIE_RESET_GPIO,
++		 gpiod_get_raw_value(d));
++	gpiod_direction_output_raw(d, 1);
++	mdelay(200);
++}
++
+ int kernel_kexec(void)
+ {
+        int error = 0;
+@@ -682,6 +713,7 @@ int kernel_kexec(void)
+ 	       cpu_hotplug_enable();
+ 	       pr_emerg("Starting new kernel\n");
+ 	       machine_shutdown();
++	       kexec_release_pcie_reset();
+        }
+ 
+        machine_kexec(kexec_image);
+-- 
+2.47.3
+

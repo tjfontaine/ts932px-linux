@@ -1,0 +1,72 @@
+[2026-12-09T07:19:51.917379] Test: cli_root/zfs_change-key/setup (run as root) [00:01] [PASS]
+[2026-12-09T07:20:01.306301] Test: cli_root/zfs_change-key/zfs_change-key (run as root) [00:09] [PASS]
+[2026-12-09T07:20:15.186268] Test: cli_root/zfs_change-key/zfs_change-key_child (run as root) [00:13] [PASS]
+[2026-12-09T07:20:19.586996] Test: cli_root/zfs_change-key/zfs_change-key_format (run as root) [00:04] [PASS]
+[2026-12-09T07:20:28.035940] Test: cli_root/zfs_change-key/zfs_change-key_inherit (run as root) [00:08] [PASS]
+[2026-12-09T07:20:36.696411] Test: cli_root/zfs_change-key/zfs_change-key_load (run as root) [00:08] [PASS]
+[2026-12-09T07:20:44.191334] Test: cli_root/zfs_change-key/zfs_change-key_location (run as root) [00:07] [PASS]
+[2026-12-09T07:20:48.770273] Test: cli_root/zfs_change-key/zfs_change-key_pbkdf2iters (run as root) [00:04] [PASS]
+[2026-12-09T07:20:57.790091] Test: cli_root/zfs_change-key/zfs_change-key_clones (run as root) [00:09] [PASS]
+[2026-12-09T07:20:59.511645] Test: cli_root/zfs_change-key/cleanup (run as root) [00:01] [PASS]
+[2026-12-09T07:21:04.090526] Test: cli_root/zfs_clone/setup (run as root) [00:04] [PASS]
+[2026-12-09T07:21:12.547618] Test: cli_root/zfs_clone/zfs_clone_encrypted (run as root) [00:08] [PASS]
+[2026-12-09T07:21:15.554486] Test: cli_root/zfs_clone/cleanup (run as root) [00:02] [PASS]
+[2026-12-09T07:21:16.820140] Test: cli_root/zfs_create/setup (run as root) [00:01] [PASS]
+[2026-12-09T07:21:36.912022] Test: cli_root/zfs_create/zfs_create_encrypted (run as root) [00:20] [PASS]
+[2026-12-09T07:22:04.823851] Test: cli_root/zfs_create/zfs_create_crypt_combos (run as root) [00:27] [PASS]
+[2026-12-09T07:22:06.514155] Test: cli_root/zfs_create/cleanup (run as root) [00:01] [PASS]
+[2026-12-09T07:22:12.955548] Test: cli_root/zfs_load-key/setup (run as root) [00:06] [PASS]
+[2026-12-09T07:22:23.491036] Test: cli_root/zfs_load-key/zfs_load-key (run as root) [00:10] [PASS]
+[2026-12-09T07:22:27.244260] Test: cli_root/zfs_load-key/zfs_load-key_all (run as root) [00:03] [FAIL]
+[2026-12-09T07:22:32.961366] Test: cli_root/zfs_load-key/zfs_load-key_file (run as root) [00:05] [PASS]
+[2026-12-09T07:22:41.650247] Test: cli_root/zfs_load-key/zfs_load-key_location (run as root) [00:08] [FAIL]
+[2026-12-09T07:22:48.862326] Test: cli_root/zfs_load-key/zfs_load-key_noop (run as root) [00:07] [PASS]
+[2026-12-09T07:22:54.699991] Test: cli_root/zfs_load-key/zfs_load-key_recursive (run as root) [00:05] [FAIL]
+[2026-12-09T07:22:56.801359] Test: cli_root/zfs_load-key/cleanup (run as root) [00:02] [PASS]
+[2026-12-09T07:23:00.385988] Test: cli_root/zfs_receive/setup (run as root) [00:03] [PASS]
+[2026-12-09T07:23:05.678504] Test: cli_root/zfs_receive/zfs_receive_from_encrypted (run as root) [00:05] [PASS]
+[2026-12-09T07:23:17.305156] Test: cli_root/zfs_receive/zfs_receive_to_encrypted (run as root) [00:11] [PASS]
+[2026-12-09T07:23:25.607126] Test: cli_root/zfs_receive/zfs_receive_raw (run as root) [00:08] [PASS]
+[2026-12-09T07:23:38.250151] Test: cli_root/zfs_receive/zfs_receive_raw_incremental (run as root) [00:12] [PASS]
+[2026-12-09T07:23:44.246006] Test: cli_root/zfs_receive/zfs_receive_raw_-d (run as root) [00:05] [PASS]
+[2026-12-09T07:23:52.740902] Test: cli_root/zfs_receive/zfs_receive_-wR-encrypted-mix (run as root) [00:08] [PASS]
+[2026-12-09T07:23:54.502546] Test: cli_root/zfs_receive/cleanup (run as root) [00:01] [PASS]
+[2026-12-09T07:23:55.710092] Test: cli_root/zfs_unload-key/setup (run as root) [00:01] [PASS]
+[2026-12-09T07:24:00.081795] Test: cli_root/zfs_unload-key/zfs_unload-key (run as root) [00:04] [PASS]
+[2026-12-09T07:24:09.847243] Test: cli_root/zfs_unload-key/zfs_unload-key_all (run as root) [00:09] [PASS]
+[2026-12-09T07:24:18.316221] Test: cli_root/zfs_unload-key/zfs_unload-key_recursive (run as root) [00:08] [PASS]
+[2026-12-09T07:24:19.999213] Test: cli_root/zfs_unload-key/cleanup (run as root) [00:01] [PASS]
+[2026-12-09T07:24:21.939859] Test: cli_root/zpool_import/setup (run as root) [00:01] [PASS]
+[2026-12-09T07:24:31.465888] Test: cli_root/zpool_import/zpool_import_encrypted (run as root) [00:09] [PASS]
+[2026-12-09T07:24:43.111301] Test: cli_root/zpool_import/zpool_import_encrypted_load (run as root) [00:11] [PASS]
+[2026-12-09T07:24:45.014862] Test: cli_root/zpool_import/cleanup (run as root) [00:01] [PASS]
+[2026-12-09T07:24:57.912735] Test: rsend/setup (run as root) [00:12] [PASS]
+[2026-12-09T07:25:09.468949] Test: rsend/recv_dedup_encrypted_zvol (run as root) [00:11] [FAIL]
+[2026-12-09T07:25:18.656131] Test: rsend/send_encrypted_incremental (run as root) [00:09] [PASS]
+[2026-12-09T07:25:22.947225] Test: rsend/send_encrypted_freeobjects (run as root) [00:04] [PASS]
+[2026-12-09T07:25:44.815175] Test: rsend/send_encrypted_hierarchy (run as root) [00:21] [FAIL]
+[2026-12-09T07:26:13.578636] Test: rsend/send_encrypted_props (run as root) [00:28] [PASS]
+[2026-12-09T07:26:22.636143] Test: rsend/send_encrypted_truncated_files (run as root) [00:09] [PASS]
+[2026-12-09T07:39:07.216632] Test: rsend/send_realloc_encrypted_files (run as root) [12:44] [PASS]
+[2026-12-09T07:39:24.096737] Test: rsend/send_mixed_raw (run as root) [00:16] [PASS]
+[2026-12-09T07:39:29.997829] Test: rsend/send-wR_encrypted_zvol (run as root) [00:05] [FAIL]
+[2026-12-09T07:41:36.925956] Test: rsend/send_raw_spill_block (run as root) [02:06] [PASS]
+[2026-12-09T07:45:49.041001] Test: rsend/send_raw_ashift (run as root) [04:11] [PASS]
+[2026-12-09T07:45:54.843756] Test: rsend/send_raw_large_blocks (run as root) [00:05] [PASS]
+[2026-12-09T07:46:52.315090] Test: rsend/send_leak_keymaps (run as root) [00:57] [PASS]
+[2026-12-09T07:46:54.290208] Test: rsend/cleanup (run as root) [00:01] [PASS]
+Results Summary
+PASS	  51
+FAIL	   6
+Running Time:	00:27:04
+Percent passed:	89.5%
+Tests with results other than PASS that are expected:
+Tests with result of PASS that are unexpected:
+Tests with results other than PASS that are unexpected:
+    FAIL cli_root/zfs_load-key/zfs_load-key_all (expected PASS)
+    FAIL cli_root/zfs_load-key/zfs_load-key_location (expected PASS)
+    FAIL cli_root/zfs_load-key/zfs_load-key_recursive (expected PASS)
+    FAIL rsend/recv_dedup_encrypted_zvol (expected PASS)
+    FAIL rsend/send-wR_encrypted_zvol (expected PASS)
+    FAIL rsend/send_encrypted_hierarchy (expected PASS)
+=== ZTS end 2026-12-09T07:46:57Z

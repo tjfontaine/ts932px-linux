@@ -1,0 +1,111 @@
+#!/bin/sh
+# ts-slot: the TS-932PX A/B slot record and boot-count logic (busybox sh; also runs on QTS and the
+# build host). One record, a key=value file, on the ts-boot partition (ext4): /slot.env
+#   SEQ=<n>      bumped on every write
+#   GOOD=a|b|    last slot that passed the health check ("" = none yet)
+#   TRIAL=a|b|   slot on trial ("" = none)
+#   TRIES=<n>    boots left for the trial slot
+#   BAD=a|b|     last trial that ran out of tries (informational)
+#   A_VERSION= B_VERSION=   image version written to each slot
+#
+# Rules (the same wherever the slot is chosen: initramfs now, the QTS hook and U-Boot later):
+#   1. TRIAL set and TRIES > 0  -> boot TRIAL; TRIES - 1 is written *before* the boot.
+#   2. TRIAL set and TRIES = 0  -> the trial used its tries without being marked good:
+#                                  BAD=TRIAL, TRIAL cleared; go on to 3.
+#   3. GOOD set                 -> boot GOOD.
+#   4. otherwise                -> none: stay in the initramfs (SSH, watchdog, auto-return).
+# The health check of the booted system calls `mark-good`, which sets GOOD and ends the trial.
+#
+#   ts-slot choose <file>                 print the slot rules 1-4 pick, without writing
+#   ts-slot boot <file>                   apply rules 1-4 (writes the record), print the slot or "none"
+#   ts-slot mark-good <file> <slot>
+#   ts-slot set-trial <file> <slot> [tries] [version]   tries default 2 (2026-12-08); refused for
+#                                         the good slot (exit 3): a bad image must never stay "good"
+#   ts-slot clear-trial <file> <slot>     withdraw <slot>'s trial (before rewriting it)
+#   ts-slot fail-trial <file> <slot>      the picked trial could not even be mounted: BAD=<slot>,
+#                                         trial cleared; prints the good slot (or none) to boot now
+#   ts-slot init <file>                   create an empty record if there is none
+#   ts-slot show <file>
+# Writes are atomic (temp file, fsync, rename, fsync of the directory via sync).
+set -u
+
+load() {
+  SEQ=0; GOOD=; TRIAL=; TRIES=0; BAD=; A_VERSION=; B_VERSION=
+  [ -f "$1" ] || return 0
+  while IFS='=' read -r k v || [ -n "$k" ]; do   # a last line without a newline still counts
+    v=${v%"$(printf '\r')"}                         # and CRLF line ends are tolerated
+    case $k in
+      SEQ|TRIES) case $v in ''|*[!0-9]*) v=0 ;; esac; eval "$k=\$v" ;;
+      GOOD|TRIAL|BAD) case $v in a|b|'') eval "$k=\$v" ;; esac ;;
+      A_VERSION|B_VERSION) eval "$k=\$v" ;;
+    esac
+  done < "$1"
+}
+
+save() {
+  SEQ=$((SEQ + 1))
+  t="$1.tmp.$$"
+  { echo "# TS-932PX slot record (ts-slot); edit with ts-slot"
+    echo "SEQ=$SEQ"; echo "GOOD=$GOOD"; echo "TRIAL=$TRIAL"; echo "TRIES=$TRIES"; echo "BAD=$BAD"
+    echo "A_VERSION=$A_VERSION"; echo "B_VERSION=$B_VERSION"; } > "$t" || return 1
+  sync "$t" 2>/dev/null || sync
+  mv -f "$t" "$1" && sync
+}
+
+slotok() { case $1 in a|b) return 0 ;; *) echo "bad slot '$1' (a or b)" >&2; return 2 ;; esac; }
+
+# Rules 1-4. Sets PICK and, if $1 = write, updates the record variables (caller saves).
+decide() {
+  PICK=none; WHY=
+  if [ -n "$TRIAL" ] && [ "$TRIES" -gt 0 ]; then
+    PICK=$TRIAL; TRIES=$((TRIES - 1)); WHY="trial $TRIAL, $TRIES tries left after this boot"; return
+  fi
+  if [ -n "$TRIAL" ]; then
+    WHY="trial $TRIAL out of tries: marked bad; "; BAD=$TRIAL; TRIAL=; TRIES=0
+  fi
+  if [ -n "$GOOD" ] && [ "$GOOD" != "$BAD" ]; then PICK=$GOOD; WHY="${WHY}good slot $GOOD"
+  elif [ -n "$GOOD" ]; then WHY="${WHY}good slot $GOOD is also marked bad: not booted"
+  else WHY="${WHY}no good slot"; fi
+}
+
+cmd=${1:-}; f=${2:-}
+[ -n "$cmd" ] && [ -n "$f" ] || { sed -n '2,33p' "$0" >&2; exit 2; }
+load "$f"
+case $cmd in
+  choose) decide; echo "$PICK"; echo "$WHY" >&2 ;;
+  boot)
+    G0=$GOOD; B0=$BAD
+    before="$TRIAL/$TRIES/$GOOD/$BAD"; decide
+    if [ "$before" != "$TRIAL/$TRIES/$GOOD/$BAD" ] && ! save "$f"; then
+      # The try could not be counted: never boot the trial uncounted (it could loop). Boot the good
+      # slot as recorded, if any, and say why (review finding 6).
+      if [ -n "$G0" ] && [ "$G0" != "$B0" ]; then PICK=$G0; else PICK=none; fi
+      echo "$PICK"; echo "cannot write the record ($f): trial not booted; ${PICK} as recorded" >&2; exit 0
+    fi
+    echo "$PICK"; echo "$WHY" >&2 ;;
+  mark-good)
+    s=${3:-}; slotok "$s" || exit 2
+    [ "$GOOD" = "$s" ] && [ "$TRIAL" != "$s" ] && [ "$BAD" != "$s" ] && exit 0   # nothing changes: no write
+    GOOD=$s; [ "$TRIAL" = "$s" ] && { TRIAL=; TRIES=0; }; [ "$BAD" = "$s" ] && BAD=
+    save "$f" ;;
+  set-trial)
+    s=${3:-}; n=${4:-2}; slotok "$s" || exit 2
+    case $n in ''|*[!0-9]*) echo "bad tries '$n'" >&2; exit 2 ;; esac
+    [ "$GOOD" = "$s" ] && { echo "slot $s is the good slot: not put on trial (boot the other slot first)" >&2; exit 3; }
+    TRIAL=$s; TRIES=$n; [ "$BAD" = "$s" ] && BAD=
+    [ -n "${5:-}" ] && { [ $s = a ] && A_VERSION=$5 || B_VERSION=$5; }
+    save "$f" ;;
+  clear-trial)
+    s=${3:-}; slotok "$s" || exit 2
+    [ "$TRIAL" = "$s" ] || exit 0
+    TRIAL=; TRIES=0; save "$f" ;;
+  fail-trial)
+    s=${3:-}; slotok "$s" || exit 2
+    [ "$TRIAL" = "$s" ] && { TRIAL=; TRIES=0; }
+    BAD=$s; [ "$GOOD" = "$s" ] && GOOD=
+    save "$f" || { echo "ts-slot: cannot write $f" >&2; }
+    decide; echo "$PICK"; echo "trial $s failed to mount: marked bad; $WHY" >&2 ;;
+  init) [ -f "$f" ] || save "$f" ;;
+  show) [ -f "$f" ] && grep -v '^#' "$f" || echo "(no record at $f)" ;;
+  *) echo "unknown command $cmd" >&2; exit 2 ;;
+esac

@@ -1,0 +1,11 @@
+# busybox crond (started by ts-services). Times are UTC: the image has no time zone. The house's
+# quiet window, 02:00-06:00 America/Los_Angeles, is 10:00-13:00 UTC in both PST and PDT.
+* * * * * /usr/local/sbin/ts-nas-metrics zfs
+*/15 * * * * /usr/local/sbin/ts-nas-metrics smart
+7 * * * * /usr/local/sbin/ts-zfs-snap
+# Replication of datasets with ts932px:repl (the db pool's databases -> tank/private/replica), every 15 min
+3,18,33,48 * * * * /usr/local/sbin/ts-zfs-repl
+20 10 * * * /usr/local/sbin/ts-zfs-scrub
+# Apps (ts-apps): metrics every minute; each app's nightly hook (database dumps) at 11:40 UTC = 03:40 PT
+* * * * * /usr/local/sbin/ts-apps metrics
+40 11 * * * /usr/local/sbin/ts-apps nightly

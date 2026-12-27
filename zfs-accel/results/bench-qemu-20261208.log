@@ -1,0 +1,63 @@
+loaded stock: backend ICP
+round 1 load 0.64 0.25 0.09
+RESULT stock aes-256-gcm write 29.7 MB/s (9.03 s)
+RESULT stock aes-256-gcm read  32.4 MB/s (8.28 s)
+RESULT stock plain write 179.0 MB/s (1.50 s)
+RESULT stock plain read  497.1 MB/s (0.54 s)
+loaded kcapi: backend kcapi
+round 1 load 1.12 0.58 0.23
+RESULT kcapi aes-256-gcm write 131.6 MB/s (2.04 s)
+RESULT kcapi aes-256-gcm read  225.6 MB/s (1.19 s)
+RESULT kcapi plain write 153.4 MB/s (1.75 s)
+RESULT kcapi plain read  433.0 MB/s (0.62 s)
+loaded stock: backend ICP
+round 2 load 1.17 0.70 0.31
+RESULT stock aes-256-gcm write 25.3 MB/s (10.62 s)
+RESULT stock aes-256-gcm read  28.4 MB/s (9.46 s)
+RESULT stock plain write 158.8 MB/s (1.69 s)
+RESULT stock plain read  221.8 MB/s (1.21 s)
+loaded kcapi: backend kcapi
+round 2 load 1.20 0.97 0.46
+RESULT kcapi aes-256-gcm write 100.5 MB/s (2.67 s)
+RESULT kcapi aes-256-gcm read  258.1 MB/s (1.04 s)
+RESULT kcapi plain write 186.4 MB/s (1.44 s)
+RESULT kcapi plain read  462.8 MB/s (0.58 s)
+loaded stock: backend ICP
+round 3 load 1.19 1.07 0.55
+RESULT stock aes-256-gcm write 24.3 MB/s (11.04 s)
+RESULT stock aes-256-gcm read  26.9 MB/s (9.97 s)
+RESULT stock plain write 150.0 MB/s (1.79 s)
+RESULT stock plain read  378.1 MB/s (0.71 s)
+loaded kcapi: backend kcapi
+round 3 load 1.20 1.22 0.67
+RESULT kcapi aes-256-gcm write 130.3 MB/s (2.06 s)
+RESULT kcapi aes-256-gcm read  246.3 MB/s (1.09 s)
+RESULT kcapi plain write 165.7 MB/s (1.62 s)
+RESULT kcapi plain read  413.0 MB/s (0.65 s)
+RESULT stock plain write 55.5 MB/s (7.26 s)
+RESULT stock plain read  77.7 MB/s (5.18 s)
+RESULT stock aes-256-gcm write 12.2 MB/s (32.92 s)
+RESULT stock aes-256-gcm read  13.8 MB/s (29.14 s)
+RESULT stock plain write 67.3 MB/s (5.98 s)
+RESULT stock plain read  100.4 MB/s (4.01 s)
+RESULT stock aes-256-gcm write 12.1 MB/s (33.23 s)
+RESULT stock aes-256-gcm read  14.3 MB/s (28.08 s)
+RESULT kcapi plain write 59.1 MB/s (6.81 s)
+RESULT kcapi plain read  419.4 MB/s (0.96 s)
+RESULT kcapi aes-256-gcm write 83.2 MB/s (4.84 s)
+RESULT kcapi aes-256-gcm read  259.8 MB/s (1.55 s)
+RESULT kcapi plain write 192.7 MB/s (2.09 s)
+RESULT kcapi plain read  479.3 MB/s (0.84 s)
+RESULT kcapi aes-256-gcm write 140.8 MB/s (2.86 s)
+RESULT kcapi aes-256-gcm read  264.9 MB/s (1.52 s)
+[  342.835836] tcrypt: testing speed of gcm(aes) (gcm-aes-ce) encryption
+[  365.839648] tcrypt: test 23 (256 bit key, 8192 byte blocks): 14547 operations in 1 seconds (119169024 bytes)
+[  366.839658] tcrypt: testing speed of rfc4106(gcm(aes)) (rfc4106-gcm-aes-ce) decryption
+[  390.839818] tcrypt: testing speed of gcm(aes) (gcm-aes-ce) decryption
+[  413.839610] tcrypt: test 23 (256 bit key, 8192 byte blocks): 14791 operations in 1 seconds (121167872 bytes)
+[  414.880008] tcrypt: testing speed of rfc4106(gcm(aes)) (rfc4106-gcm-aes-ce) encryption
+[  438.880443] tcrypt: testing speed of gcm(aes) (gcm-aes-ce) encryption
+[  461.879645] tcrypt: test 23 (256 bit key, 8192 byte blocks): 14872 operations in 1 seconds (121831424 bytes)
+[  462.879787] tcrypt: testing speed of rfc4106(gcm(aes)) (rfc4106-gcm-aes-ce) decryption
+[  486.883680] tcrypt: testing speed of gcm(aes) (gcm-aes-ce) decryption
+[  509.879667] tcrypt: test 23 (256 bit key, 8192 byte blocks): 15338 operations in 1 seconds (125648896 bytes)

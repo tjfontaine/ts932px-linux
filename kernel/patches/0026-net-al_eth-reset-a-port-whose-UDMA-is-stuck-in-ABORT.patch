@@ -1,0 +1,133 @@
+From 7439e34ef372aa8d1301c3892a43000951bad658 Mon Sep 17 00:00:00 2001
+From: House Agent <house-agent@localhost>
+Date: Tue, 8 Dec 2026 15:15:29 -0800
+Subject: [PATCH] net: al_eth: reset a port whose UDMA is stuck in ABORT
+
+After a kexec from QTS on the TS-932PX, the SFP+ port's UDMA engines sometimes come up in ABORT
+(every state field of M2S 0x2222 and S2M 0x22222 reads 2): the port has carrier and the MAC counts
+received frames, but no descriptor is processed, no MSI-X interrupt is raised and nothing is
+sent. A stop, function reset and re-init (ip link set down/up) clears it.
+
+The link status task now reads both UDMA state registers while the port is up; two polls in a row
+with a field in ABORT log the state and error-log registers and schedule reset_task (down, FLR,
+up), at most five times per port
+(al_eth.udma_abort_reset=0 only logs it, to keep a stuck port for debugging). The registers are read directly because al_udma_state_get()
+BUG()s on a RESERVED field.
+---
+ drivers/net/ethernet/amazon/al_eth/al_eth.h   |  3 +
+ .../net/ethernet/amazon/al_eth/al_eth_main.c  | 78 +++++++++++++++++++
+ 2 files changed, 81 insertions(+)
+
+diff --git a/drivers/net/ethernet/amazon/al_eth/al_eth.h b/drivers/net/ethernet/amazon/al_eth/al_eth.h
+index bcc1e8e26..326bfb4ab 100644
+--- a/drivers/net/ethernet/amazon/al_eth/al_eth.h
++++ b/drivers/net/ethernet/amazon/al_eth/al_eth.h
+@@ -440,6 +440,9 @@ struct al_eth_adapter {
+ 	al_bool				kr_fec_enable;
+ 
+ 	struct 	work_struct 		reset_task;
++	/* UDMA abort watch (link status task): polls in a row with a UDMA in ABORT, resets done */
++	unsigned int			udma_abort_polls;
++	unsigned int			udma_abort_resets;
+ };
+ 
+ #endif /* !(AL_ETH_H) */
+diff --git a/drivers/net/ethernet/amazon/al_eth/al_eth_main.c b/drivers/net/ethernet/amazon/al_eth/al_eth_main.c
+index d724ca88e..9e255a0d0 100644
+--- a/drivers/net/ethernet/amazon/al_eth/al_eth_main.c
++++ b/drivers/net/ethernet/amazon/al_eth/al_eth_main.c
+@@ -3738,6 +3738,82 @@ static void al_eth_down(struct al_eth_adapter *adapter)
+ }
+ 
+ #if defined(CONFIG_ARCH_ALPINE)
++/*
++ * A UDMA can come up in ABORT after a kexec from QTS (TS-932PX, open work 1a: about 1 boot in 3):
++ * every state field of the M2S (0x2222) and S2M (0x22222) state registers reads 2 (ABORT, see
++ * UDMA_STATE_ABORT in al_hal_udma_main.c), no descriptor is ever processed, so the port has carrier
++ * and counts received frames at the MAC but raises no interrupt and sends nothing. A stop, function
++ * reset and re-init (what an "ip link set down/up" does) clears it. The link status task checks for
++ * it while the port is up and schedules reset_task (al_eth_down sets AL_ETH_FLAG_RESET_REQUESTED, so
++ * al_eth_up starts with an FLR). The state registers are read directly: al_udma_state_get() BUG()s
++ * on a RESERVED field.
++ */
++#define AL_ETH_UDMA_ABORT_POLLS		2	/* consecutive polls (500 ms apart) before acting */
++#define AL_ETH_UDMA_ABORT_MAX_RESETS	5
++
++/* al_eth.udma_abort_reset=0 keeps a stuck port as it is (logged only), for debugging */
++static bool udma_abort_reset = true;
++module_param(udma_abort_reset, bool, 0644);
++MODULE_PARM_DESC(udma_abort_reset, "Reset a port whose UDMA is stuck in ABORT (default on)");
++
++static bool al_eth_udma_state_abort(u32 state, int fields)
++{
++	int i;
++
++	for (i = 0; i < fields; i++)
++		if (((state >> (4 * i)) & 0x3) == 0x2)
++			return true;
++	return false;
++}
++
++static void al_eth_udma_abort_check(struct al_eth_adapter *adapter)
++{
++	union udma_regs __iomem *tx = adapter->hal_adapter.tx_udma.udma_regs;
++	union udma_regs __iomem *rx = adapter->hal_adapter.rx_udma.udma_regs;
++	u32 m2s, s2m;
++
++	if (!adapter->up || !netif_running(adapter->netdev) || !tx || !rx) {
++		adapter->udma_abort_polls = 0;
++		return;
++	}
++	m2s = readl(&tx->m2s.m2s.state);
++	s2m = readl(&rx->s2m.s2m.state);
++	if (!al_eth_udma_state_abort(m2s, 4) && !al_eth_udma_state_abort(s2m, 5)) {
++		adapter->udma_abort_polls = 0;
++		return;
++	}
++	if (++adapter->udma_abort_polls < AL_ETH_UDMA_ABORT_POLLS)
++		return;
++	adapter->udma_abort_polls = 0;
++	netdev_warn(adapter->netdev,
++		    "UDMA in ABORT: m2s state 0x%x log 0x%x/0x%x/0x%x/0x%x, s2m state 0x%x log 0x%x/0x%x/0x%x/0x%x; %s\n",
++		    m2s, readl(&tx->m2s.m2s.log_0), readl(&tx->m2s.m2s.log_1),
++		    readl(&tx->m2s.m2s.log_2), readl(&tx->m2s.m2s.log_3),
++		    s2m, readl(&rx->s2m.s2m.log_0), readl(&rx->s2m.s2m.log_1),
++		    readl(&rx->s2m.s2m.log_2), readl(&rx->s2m.s2m.log_3),
++		    !udma_abort_reset ? "udma_abort_reset=0, leaving it" :
++		    adapter->udma_abort_resets < AL_ETH_UDMA_ABORT_MAX_RESETS ?
++		    "resetting the port" : "reset limit reached, leaving it");
++	{
++		/* Which error put it there: the secondary IOFIC (group A = M2S errors, group B =
++		 * S2M errors); a cause not in the abort mask is what aborts the UDMA (HAL
++		 * al_udma_iofic_config). Read once per warning (the cause may clear on read). */
++		struct unit_regs __iomem *u = (struct unit_regs __iomem *)adapter->udma_base;
++		void __iomem *sec = &u->gen.interrupt_regs.secondary_iofic_ctrl;
++		void __iomem *mn = &u->gen.interrupt_regs.main_iofic;
++
++		netdev_warn(adapter->netdev,
++			    "UDMA error causes: m2s (sec A) 0x%08x abort-mask 0x%08x, s2m (sec B) 0x%08x abort-mask 0x%08x, main D 0x%08x\n",
++			    al_iofic_read_cause(sec, AL_INT_GROUP_A), al_iofic_abort_mask_read(sec, AL_INT_GROUP_A),
++			    al_iofic_read_cause(sec, AL_INT_GROUP_B), al_iofic_abort_mask_read(sec, AL_INT_GROUP_B),
++			    al_iofic_read_cause(mn, AL_INT_GROUP_D));
++	}
++	if (udma_abort_reset && adapter->udma_abort_resets < AL_ETH_UDMA_ABORT_MAX_RESETS) {
++		adapter->udma_abort_resets++;
++		schedule_work(&adapter->reset_task);
++	}
++}
++
+ static void al_eth_link_status_task(struct work_struct *work)
+ {
+ 	struct al_eth_adapter *adapter = container_of(to_delayed_work(work),
+@@ -3751,6 +3827,8 @@ static void al_eth_link_status_task(struct work_struct *work)
+ 		usleep_range(1, 10);
+ 	// } while (rc == -EINPROGRESS);
+ 
++	al_eth_udma_abort_check(adapter);
++
+ 	/* setting link status delay to 0 (through sysfs) will stop the task */
+ 	if (adapter->link_poll_interval != 0) {
+ 		unsigned long delay;
+-- 
+2.47.3
+

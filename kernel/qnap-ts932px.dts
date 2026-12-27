@@ -1,0 +1,498 @@
+// SPDX-License-Identifier: GPL-2.0+
+/*
+ * QNAP TS-932PX (Annapurna Labs Alpine v2 AL-324, 4x Cortex-A57)
+ *
+ * Derived from Pierre Bourdon's QNAP TS-832X board file, then checked
+ * against the device tree the unit's U-Boot (alpine_db-2.21.20) passes to
+ * QTS's 4.2.8 kernel. That tree uses Annapurna Labs' vendor bindings; the
+ * values below are translated from it. Comments say "vendor DT" where a
+ * value comes from there and "UNKNOWN" where it still does not settle it.
+ *
+ * Board specifics:
+ *  - external PCIe port 0: an ASMedia ASM1062-family AHCI controller
+ *    (1b21:0625, bay 5) on its own (mainline ahci);
+ *  - external PCIe port 1: an ASMedia ASM1806 PCIe switch with two
+ *    RTL8125 2.5GbE (mainline r8169) and an Etron EJ188 xHCI (1b6f:7052,
+ *    mainline xhci-pci);
+ *  - 2x 10GbE SFP+ are the SoC's own al_eth functions on the internal
+ *    PCIe bus (no DT node needed; board parameters come from U-Boot's
+ *    scratch registers);
+ *  - the QNAP MCU (fan, LEDs, buttons, power) is on uart1.
+ */
+
+#include "alpine-v2.dtsi"
+#include <dt-bindings/gpio/gpio.h>
+
+/ {
+	model = "QNAP TS-932PX";
+	compatible = "qnap,ts-932px", "al,alpine-v2";
+
+	aliases {
+		serial0 = &uart0;
+		serial1 = &uart1;
+		rtc0 = &rtc;
+		/*
+		 * Keep QTS's I2C bus numbers: U-Boot hands al_eth the SFP+
+		 * cages' bus as a number (vendor DT: port 0 -> 1, port 2 -> 2).
+		 */
+		i2c0 = &i2c;
+		i2c1 = &i2c_sfp_a;
+		i2c2 = &i2c_sfp_b;
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+	};
+
+	/*
+	 * The 16 GB exactly as U-Boot describes it in the live (vendor) DT:
+	 * 2 GB at 0, 4 GB at 0x1_0000_0000, 8 GB at 0x2_0000_0000 and 2 GB at
+	 * 0x4_0000_0000. U-Boot overwrites this on a normal boot; kexec-tools
+	 * with --dtb passes it through unchanged, so it must be right here.
+	 */
+	memory@0 {
+		device_type = "memory";
+		reg = <0x0 0x00000000 0x0 0x80000000>,
+		      <0x1 0x00000000 0x1 0x00000000>,
+		      <0x2 0x00000000 0x2 0x00000000>,
+		      <0x4 0x00000000 0x0 0x80000000>;
+	};
+
+	/*
+	 * External PCIe reset (PERST#) on GPIO 38 = gpio4 line 6, active low.
+	 * QTS's kernel_restart_prepare() drives it low for 5 s after
+	 * device_shutdown() and before the SoC reset (al_nas_do_pcie_reset),
+	 * which resets the bay-5 AHCI, the ASM1806 switch, both RTL8125 and the
+	 * Etron xHCI. gpio-restart does the same on restart (priority above
+	 * PSCI's 129 and sp805's 128): a 1 ms pulse, then held low for 5 s,
+	 * then the next handler resets the SoC with PERST# still asserted;
+	 * U-Boot drives the line high again. At probe it only claims the line
+	 * as an output at its inactive level (high), so it does not reset
+	 * anything; U-Boot (or the kexec loader) leaves it high.
+	 */
+	pcie-reset {
+		compatible = "gpio-restart";
+		gpios = <&gpio4 6 GPIO_ACTIVE_LOW>;
+		priority = <192>;
+		active-delay = <1>;
+		inactive-delay = <1>;
+		wait-delay = <5000>;
+	};
+
+	/*
+	 * Bay activity/presence LEDs (vendor DT "annapurna-labs,al-sata-sw-leds"
+	 * node, driven by QNAP's libahci hooks). Physical 1 is "off" there
+	 * (set at probe, 0 while lit), hence active low. Mainline has no
+	 * per-port ATA LED trigger, so no trigger is set and the state U-Boot
+	 * left is kept; userspace can drive them (or use "disk-activity", which
+	 * blinks all of them together). Ports are AHCI functions 00:08.0 and
+	 * 00:09.0, ports 0-3 each; the bay order is not recorded.
+	 */
+	sata-leds {
+		compatible = "gpio-leds";
+
+		led-0 {
+			label = "sata-08.0-p0";
+			gpios = <&gpio4 1 GPIO_ACTIVE_LOW>;
+			default-state = "keep";
+		};
+		led-1 {
+			label = "sata-08.0-p1";
+			gpios = <&gpio4 2 GPIO_ACTIVE_LOW>;
+			default-state = "keep";
+		};
+		led-2 {
+			label = "sata-08.0-p2";
+			gpios = <&gpio2 6 GPIO_ACTIVE_LOW>;
+			default-state = "keep";
+		};
+		led-3 {
+			label = "sata-08.0-p3";
+			gpios = <&gpio2 7 GPIO_ACTIVE_LOW>;
+			default-state = "keep";
+		};
+		led-4 {
+			label = "sata-09.0-p0";
+			gpios = <&gpio3 0 GPIO_ACTIVE_LOW>;
+			default-state = "keep";
+		};
+		led-5 {
+			label = "sata-09.0-p1";
+			gpios = <&gpio3 1 GPIO_ACTIVE_LOW>;
+			default-state = "keep";
+		};
+		led-6 {
+			label = "sata-09.0-p2";
+			gpios = <&gpio4 4 GPIO_ACTIVE_LOW>;
+			default-state = "keep";
+		};
+		led-7 {
+			label = "sata-09.0-p3";
+			gpios = <&gpio4 5 GPIO_ACTIVE_LOW>;
+			default-state = "keep";
+		};
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/*
+		 * Secure monitor firmware lives in the lowest 1 MB (vendor DT:
+		 * /memreserve/ 0x0 0x100000). QTS (4.2) never uses RAM below its
+		 * load base at 64 MB, so nothing has ever shown 1-64 MB is free of
+		 * boot-loader or firmware state. Keep all of it out of the kernel's
+		 * hands (64 MB of 16 GB) until a boot proves it safe.
+		 */
+		firmware@0 {
+			reg = <0x0 0x0 0x0 0x4000000>;
+			no-map;
+		};
+
+		/*
+		 * QTS's pstore region, laid out exactly as QTS's ramoops lays it
+		 * out, so each kernel can read the other's records: QTS's
+		 * built-in command line has memmap=2M$0xb000000
+		 * ramoops.mem_address=0xb000000 ramoops.mem_size=0x200000
+		 * ramoops.console_size=0x100000, and 4.2's ramoops defaults the
+		 * other sizes to 4 KB (MIN_MEM_SIZE) with ECC off. Both kernels
+		 * place dmesg records (4 KB each) from the start, then the 1 MB
+		 * console, then two 4 KB zones (4.2: ftrace, pmsg; 7.3: pmsg,
+		 * ftrace; same offsets, so the dmesg and console zones line up).
+		 * Records must not be compressed (CONFIG_PSTORE_COMPRESS off).
+		 */
+		ramoops@b000000 {
+			compatible = "ramoops";
+			reg = <0x0 0x0b000000 0x0 0x200000>;
+			record-size = <0x1000>;
+			console-size = <0x100000>;
+			ftrace-size = <0x1000>;
+			pmsg-size = <0x1000>;
+			ecc-size = <0>;
+		};
+	};
+
+	thermal-zones {
+		cpu-thermal {
+			thermal-sensors = <&thermal0>;
+			polling-delay = <1000>;
+			polling-delay-passive = <250>;
+
+			trips {
+				/*
+				 * Vendor DT: the same single 105 C critical trip.
+				 * No cooling device: the fan is driven through the
+				 * MCU on ttyS1 by a userspace daemon. Power-off is
+				 * not implemented, so a critical trip ends in a
+				 * halted (WFI) system rather than a powered-off one.
+				 */
+				cpu-crit {
+					type = "critical";
+					temperature = <105000>;
+					hysteresis = <2000>;
+				};
+			};
+		};
+	};
+};
+
+/*
+ * Vendor DT: arch-timer clock-frequency = 58333312. Mainline omits it and
+ * reads CNTFRQ_EL0; keep the vendor value in case this firmware leaves
+ * CNTFRQ unprogrammed (QTS has always booted with it in the DT).
+ */
+&{/timer} {
+	clock-frequency = <58333312>;
+};
+
+/*
+ * Vendor DT: sbclk is a 500 MHz fixed clock (mainline's alpine-v2.dtsi says
+ * 1 MHz, which is wrong for this board). It clocks the SP805 watchdog, the
+ * SP804 timers and the DesignWare I2C. At 500 MHz the SP805's longest
+ * timeout is 2 * 2^32 / 500 MHz, about 17 s.
+ */
+&sbclk {
+	clock-frequency = <500000000>;
+};
+
+/*
+ * Vendor DT (wdt0): the SP805's WDOGINT is SPI 13. With it the driver turns
+ * the first expiry into a pretimeout (panic, so kdump records a wedge)
+ * before the hardware reset one period later. timeout-sec is the software
+ * timeout userspace must ping within; the core pings the ~8.6 s hardware
+ * period in between.
+ */
+&watchdog {
+	interrupts = <GIC_SPI 13 IRQ_TYPE_LEVEL_HIGH>;
+	timeout-sec = <30>;
+};
+
+/* Vendor DT: timer0 is disabled; the arch timer is the time source. */
+&timer0 {
+	status = "disabled";
+};
+
+/*
+ * Vendor DT: the MSI-X frame uses SPIs 161-318 (al,msi-base-spi = 0xa1,
+ * al,msi-num-spis = 0x9e), not mainline's 160-319.
+ */
+&msix {
+	al,msi-base-spi = <161>;
+	al,msi-num-spis = <158>;
+};
+
+/*
+ * Vendor DT ("i2c-pld" at 0xfd880000): every device is on the root bus, not
+ * behind the mux: DS1337 RTC at 0x68, an RX8010 RTC node at 0x32 (the same
+ * vendor tree serves the TS-832X, which has that chip), the bay-LED
+ * controller ("pic,722A") at 0x18 and the PCA9543 at 0x70 with no children.
+ * The aliases above keep QTS's bus numbers for the mux channels.
+ */
+&i2c {
+	status = "okay";
+	clocks = <&sbclk>;
+	i2c-sda-hold-time-ns = <100>;
+
+	rtc: rtc@68 {
+		compatible = "dallas,ds1337";
+		reg = <0x68>;
+		wakeup-source;
+	};
+
+	/*
+	 * Listed by the vendor DT, but the hardware audit found a DS1337,
+	 * not an RX8010, on this unit. Disabled; enable it only if i2cdetect
+	 * shows a device at 0x32.
+	 */
+	rtc@32 {
+		compatible = "epson,rx8010";
+		reg = <0x32>;
+		status = "disabled";
+	};
+
+	/* Bay LED controller at 0x18: no driver, left undescribed. */
+
+	/*
+	 * The PCA9543's two channels are the buses QTS numbers i2c-1 and
+	 * i2c-2 (pca954x registers them after the root bus, in channel order),
+	 * and the vendor DT's ethernet port0/port2 "i2c-id" 1 and 2 point at
+	 * them: these are the SFP+ cage buses al_eth reads module EEPROMs on.
+	 * Which cage is on which channel is not stated anywhere; the aliases
+	 * only reproduce QTS's numbering, so al_eth gets the same buses.
+	 */
+	i2c-mux@70 {
+		compatible = "nxp,pca9543";
+		reg = <0x70>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		i2c_sfp_a: i2c@0 {
+			reg = <0>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
+
+		i2c_sfp_b: i2c@1 {
+			reg = <1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
+	};
+};
+
+/*
+ * Vendor DT: external PCIe ports 0 and 1 are enabled, 2 and 3 disabled.
+ * lspci on QTS (domain 0001 = port 0, 0002 = port 1): port 0 has only the
+ * bay-5 ASMedia AHCI (1b21:0625) behind its root bridge; port 1 has the
+ * ASMedia ASM1806 switch (1b21:1806) with both RTL8125 2.5GbE (10ec:8125)
+ * and the Etron xHCI (1b6f:7052) below it. Both ports are needed.
+ * Linux numbers the domains in probe order, not as QTS does.
+ *
+ * The vendor DT marks every PCIe host dma-coherent and QNAP's driver turns
+ * the port's AXI snoop on for it. Both external ports are run the same way
+ * here (pcie-al sets the snoop bits from dma-coherent): QNAP's firmware
+ * leaves them snooping across the kexec, and a non-coherent kernel against a
+ * snooping port is the mismatch that broke al_eth (0027) and was suspected
+ * for SATA (0030). Measured under 7.3 before this change: arctl/awctl =
+ * 0x0c0000bf on both ports (override + snoop).
+ */
+&pcie_external0 {
+	status = "okay";
+	dma-coherent;
+};
+
+&{/soc} {
+	/*
+	 * External port 1, translated from the vendor node (registers at
+	 * 0xfd820000, local bridge config space at +0x2000, ECAM window at
+	 * 0xfb700000, memory window at 0xc8010000, INTx on SPI 42). Port 0's
+	 * controller interrupt (SPI 49 in Pierre Bourdon's node) has no
+	 * counterpart in the vendor DT and is omitted; pcie-al does not use it.
+	 */
+	pcie_external1: pcie@fb700000 {
+		compatible = "amazon,al-alpine-v2-pcie";
+		device_type = "pci";
+		#size-cells = <2>;
+		#address-cells = <3>;
+		#interrupt-cells = <1>;
+		reg = <0x0 0xfb700000 0x0 0x00100000>,
+		      <0x0 0xfd820000 0x0 0x00002000>,
+		      <0x0 0xfd822000 0x0 0x00001000>;
+		reg-names = "config", "controller", "dbi";
+		bus-range = <0x00 0xff>;
+		interrupt-map-mask = <0x00 0 0 7>;
+		interrupt-map = <0x0000 0 0 1 &gic GIC_SPI 42 IRQ_TYPE_LEVEL_HIGH>;
+		ranges = <0x02000000 0x0 0xc8010000 0x0 0xc8010000 0x0 0x07ff0000>;
+		msi-parent = <&msix>;
+		dma-coherent;
+	};
+
+	/*
+	 * Vendor DT: reg 0xfa100000/0x202000, interrupt SPI 1, clocked by
+	 * sbclk, max-onfi-timing-mode 1 (al_nand's built-in limit is also 1).
+	 * Disabled: the al_nand module is only for deliberate reads of QTS's
+	 * flash. Partitions follow the vendor mtdparts and are read-only.
+	 */
+	nand-controller@fa100000 {
+		compatible = "al,alpine-nand";
+		reg = <0x0 0xfa100000 0x0 0x202000>;
+		interrupts = <GIC_SPI 1 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&sbclk>;
+		status = "disabled";
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "boot1_kernel";
+				reg = <0x00000000 0x02000000>;
+				read-only;
+			};
+
+			partition@2000000 {
+				label = "boot1_rootfs2";
+				reg = <0x02000000 0x0d800000>;
+				read-only;
+			};
+
+			partition@f800000 {
+				label = "boot2_kernel";
+				reg = <0x0f800000 0x02000000>;
+				read-only;
+			};
+
+			partition@11800000 {
+				label = "boot2_rootfs2";
+				reg = <0x11800000 0x0d800000>;
+				read-only;
+			};
+
+			partition@1f000000 {
+				label = "config";
+				reg = <0x1f000000 0x00f00000>;
+				read-only;
+			};
+		};
+	};
+};
+
+/*
+ * The six PL061 GPIO blocks (8 lines each), from the vendor DT. QTS numbers
+ * them 0-47 in order (baseidx); 7.3 numbers them dynamically, so refer to
+ * them by controller and line. Used: gpio4 line 6 (QTS GPIO 38, PCIe
+ * reset) and the bay LEDs on gpio2/3/4.
+ */
+&{/soc/io-bus@fc000000} {
+	gpio0: gpio@1887000 {
+		compatible = "arm,pl061", "arm,primecell";
+		reg = <0x1887000 0x1000>;
+		interrupts = <GIC_SPI 2 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&sbclk>;
+		clock-names = "apb_pclk";
+		gpio-controller;
+		#gpio-cells = <2>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+	};
+
+	gpio1: gpio@1888000 {
+		compatible = "arm,pl061", "arm,primecell";
+		reg = <0x1888000 0x1000>;
+		interrupts = <GIC_SPI 3 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&sbclk>;
+		clock-names = "apb_pclk";
+		gpio-controller;
+		#gpio-cells = <2>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+	};
+
+	gpio2: gpio@1889000 {
+		compatible = "arm,pl061", "arm,primecell";
+		reg = <0x1889000 0x1000>;
+		interrupts = <GIC_SPI 4 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&sbclk>;
+		clock-names = "apb_pclk";
+		gpio-controller;
+		#gpio-cells = <2>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+	};
+
+	gpio3: gpio@188a000 {
+		compatible = "arm,pl061", "arm,primecell";
+		reg = <0x188a000 0x1000>;
+		interrupts = <GIC_SPI 5 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&sbclk>;
+		clock-names = "apb_pclk";
+		gpio-controller;
+		#gpio-cells = <2>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+	};
+
+	gpio4: gpio@188b000 {
+		compatible = "arm,pl061", "arm,primecell";
+		reg = <0x188b000 0x1000>;
+		interrupts = <GIC_SPI 6 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&sbclk>;
+		clock-names = "apb_pclk";
+		gpio-controller;
+		#gpio-cells = <2>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+	};
+
+	gpio5: gpio@1897000 {
+		compatible = "arm,pl061", "arm,primecell";
+		reg = <0x1897000 0x1000>;
+		interrupts = <GIC_SPI 7 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&sbclk>;
+		clock-names = "apb_pclk";
+		gpio-controller;
+		#gpio-cells = <2>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+	};
+};
+
+&uart0 {
+	status = "okay";
+};
+
+/*
+ * Connected to the QNAP MCU (fan, LEDs, buttons, beeper). 115200 8N1.
+ * One system fan (fan 0, PWM 51-255; measured from 7.3: 660 RPM at 51,
+ * 1860 RPM at 255). No cooling-levels: a userspace policy that also
+ * weighs the drive temperatures sets pwm1; the driver starts it at 255.
+ */
+&uart1 {
+	status = "okay";
+
+	mcu {
+		compatible = "qnap,ts932px-mcu";
+	};
+};

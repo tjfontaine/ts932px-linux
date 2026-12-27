@@ -1,0 +1,85 @@
+#!/bin/sh
+# ts-zfs-layout: make the pool's datasets match /etc/ts932px/datasets.conf.
+#   ts-zfs-layout check <pool> [conf]   print what differs; exit 1 if anything does (changes nothing)
+#   ts-zfs-layout apply <pool> [conf]   create missing datasets, set differing properties
+# Never destroys, renames or changes creation-only properties of an existing dataset (it reports
+# them). For a new encryption root with keyformat=raw and a file:// keylocation it makes the key
+# (32 random bytes, 0400) if the file does not exist yet, and marks it ESCROW-PENDING until the key
+# is stored in 1Password (then delete the marker; the metric ts932px_zfs_key_escrow_pending alerts).
+set -u
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+TS_WHO=ts-zfs-layout
+. /usr/lib/ts932px/nas-lib.sh
+MODE=${1:-}; POOL=${2:-}; CONF=${3:-/etc/ts932px/datasets.conf}
+case $MODE in check|apply) ;; *) echo "usage: ts-zfs-layout check|apply <pool> [conf]" >&2; exit 2 ;; esac
+[ -n "$POOL" ] && zpool list -H -o name "$POOL" >/dev/null 2>&1 || { echo "pool '$POOL' not imported" >&2; exit 2; }
+CREATE_ONLY=" encryption keyformat keylocation pbkdf2iters normalization utf8only casesensitivity "
+drift=0; rc=0
+mkkey() {   # mkkey <path>
+  [ -e "$1" ] && return 0
+  [ "$MODE" = apply ] || { echo "  would create key $1"; return 0; }
+  nas_state_ok || { echo "ts-state not mounted: refusing to put a key on a volatile filesystem" >&2; return 1; }
+  mkdir -p "${1%/*}"; chmod 0700 "${1%/*}"
+  ( umask 077; dd if=/dev/urandom of="$1.tmp" bs=32 count=1 2>/dev/null ) && [ "$(stat -c %s "$1.tmp")" = 32 ] &&
+    chmod 0400 "$1.tmp" && mv "$1.tmp" "$1" || return 1
+  : > "$1.ESCROW-PENDING"
+  nas_log "new dataset key $1: copy it into 1Password, then remove $1.ESCROW-PENDING"
+}
+bytes() {   # integers only (busybox awk has no ^): 6T, 1536G, 128K, 1M, or plain bytes
+  case $1 in
+    *[0-9]K) echo $(( ${1%K} << 10 )) ;; *[0-9]M) echo $(( ${1%M} << 20 )) ;;
+    *[0-9]G) echo $(( ${1%G} << 30 )) ;; *[0-9]T) echo $(( ${1%T} << 40 )) ;;
+    *[0-9]P) echo $(( ${1%P} << 50 )) ;; *) echo "$1" ;;
+  esac
+}
+T=$(mktemp); trap 'rm -f "$T"' EXIT
+sed -e 's/#.*//' -e "s/{pool}/$POOL/g" "$CONF" > "$T"
+while read -r ds props; do
+  [ -n "$ds" ] || continue
+  set -- $props
+  if ! zfs list -H -o name "$ds" >/dev/null 2>&1; then
+    drift=1; echo "missing: $ds ($props)"
+    [ "$MODE" = apply ] || continue
+    opts=; u=
+    for p; do
+      case $p in keylocation=file://*) mkkey "${p#keylocation=file://}" || { rc=1; continue 2; } ;; esac
+      # Something is mounted there already (Docker's ts-state bind before the pool existed, with
+      # containerd/dockerd running on it): create it unmounted; it mounts at the next boot's import,
+      # before ts-services starts Docker, instead of covering a running daemon's data now.
+      case $p in mountpoint=/*) mountpoint -q "${p#mountpoint=}" 2>/dev/null && u=-u ;; esac
+      opts="$opts -o $p"
+    done
+    if zfs create $u $opts "$ds"; then nas_log "created $ds${u:+ (not mounted: ${ds} mounts at the next boot)}"; else echo "zfs create $ds failed" >&2; rc=1; fi
+    continue
+  fi
+  for p; do
+    k=${p%%=*}; v=${p#*=}
+    cur=$(zfs get -H -o value "$k" "$ds" 2>/dev/null)
+    # zfs prints sizes rounded (6T); compare exact bytes for numeric properties.
+    case $k in quota|refquota|reservation|refreservation|recordsize)
+      cur=$(zfs get -Hp -o value "$k" "$ds"); v=$(bytes "$v")
+      [ "$v" = none ] && v=0 ;;
+    esac
+    [ "$cur" = "$v" ] && continue
+    case $CREATE_ONLY in *" $k "*) echo "differs (creation-only, left as is): $ds $k=$cur (conf $v)"; continue ;; esac
+    drift=1; echo "differs: $ds $k=$cur (conf $v)"
+    [ "$MODE" = apply ] || continue
+    if zfs set "$k=${p#*=}" "$ds"; then nas_log "set $ds $k=${p#*=}"; else rc=1; fi
+  done
+done < "$T"
+# Owners of share roots (ts932px:owner=user:group), once the datasets are mounted.
+while read -r ds props; do
+  [ -n "$ds" ] || continue
+  for p in $props; do
+    case $p in ts932px:owner=*) ;; *) continue ;; esac
+    want=${p#*=}; mp=$(zfs get -H -o value mountpoint "$ds"); [ "$(zfs get -H -o value mounted "$ds")" = yes ] || continue
+    have=$(stat -c %U:%G "$mp")
+    [ "$have" = "$want" ] && [ "$(stat -c %a "$mp")" = 2770 ] && continue
+    drift=1; echo "differs: $mp owner $have mode $(stat -c %a "$mp") (conf $want 2770)"
+    [ "$MODE" = apply ] || continue
+    chown "$want" "$mp" && chmod 2770 "$mp" && nas_log "owner of $mp set to $want, mode 2770" || rc=1
+  done
+done < "$T"
+[ "$MODE" = check ] && { [ $drift = 0 ] && echo "no drift: $POOL matches $CONF"; exit $drift; }
+[ $drift = 0 ] && echo "nothing to do: $POOL matches $CONF"
+exit $rc

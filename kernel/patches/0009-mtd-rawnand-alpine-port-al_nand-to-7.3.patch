@@ -1,0 +1,146 @@
+From ee40e3c6c6e1e0d8ed1874c8816d8f4a8f377eea Mon Sep 17 00:00:00 2001
+From: Timothy J Fontaine <tjfontaine@atxconsulting.com>
+Date: Mon, 7 Dec 2026 20:53:03 -0800
+Subject: [PATCH 09/20] mtd: rawnand: alpine: port al_nand to 7.3
+
+ - struct onfi_params: async_timing_mode is now sdr_timing_modes (same
+   fix as the TS-431P port), and tolerate a non-ONFI chip
+   (chip->parameters.onfi == NULL),
+ - platform_driver .remove returns void,
+ - make the driver's helpers static: names like nand_read_buff() and
+   nand_cmd_ctrl() were global and collide with the raw NAND core's
+   namespace when the driver is built in,
+ - drop .owner.
+
+On QNAP TS-x32X units this NAND holds QTS's kernel/rootfs slots; the
+driver keeps an in-memory bad block table only (no NAND_BBT_USE_FLASH),
+so probing it does not write to the flash. Keep it modular anyway.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/mtd/nand/raw/alpine/al_nand_main.c | 25 ++++++++++------------
+ 1 file changed, 11 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/mtd/nand/raw/alpine/al_nand_main.c b/drivers/mtd/nand/raw/alpine/al_nand_main.c
+index 1220f3ddc..73fdfe508 100644
+--- a/drivers/mtd/nand/raw/alpine/al_nand_main.c
++++ b/drivers/mtd/nand/raw/alpine/al_nand_main.c
+@@ -218,7 +218,7 @@ static void nand_wait_cmd_fifo_empty(
+ 		pr_err("Wait for empty cmd fifo for more than a sec!\n");
+ }
+ 
+-void nand_cmd_ctrl(struct nand_chip *chip, int dat, unsigned int ctrl)
++static void nand_cmd_ctrl(struct nand_chip *chip, int dat, unsigned int ctrl)
+ {
+ 	uint32_t cmd;
+ 	enum al_nand_command_type type;
+@@ -257,7 +257,7 @@ void nand_cmd_ctrl(struct nand_chip *chip, int dat, unsigned int ctrl)
+ 	}
+ }
+ 
+-void nand_dev_select(struct nand_chip *chip, int chipnr)
++static void nand_dev_select(struct nand_chip *chip, int chipnr)
+ {
+ 	struct nand_data *nand = nand_get_controller_data(chip);
+ 
+@@ -269,7 +269,7 @@ void nand_dev_select(struct nand_chip *chip, int chipnr)
+ 	dev_dbg(&nand->pdev->dev, "nand_dev_select: chipnr = %d\n", chipnr);
+ }
+ 
+-int nand_dev_ready(struct nand_chip *chip)
++static int nand_dev_ready(struct nand_chip *chip)
+ {
+ 	struct nand_data *nand = nand_get_controller_data(chip);
+ 	int is_ready = 0;
+@@ -284,7 +284,7 @@ int nand_dev_ready(struct nand_chip *chip)
+ /*
+  * read len bytes from the nand device.
+  */
+-void nand_read_buff(struct nand_chip *chip, uint8_t *buf, int len)
++static void nand_read_buff(struct nand_chip *chip, uint8_t *buf, int len)
+ {
+ 	struct nand_data *nand = nand_get_controller_data(chip);
+ 	uint32_t cw_size;
+@@ -325,7 +325,7 @@ void nand_read_buff(struct nand_chip *chip, uint8_t *buf, int len)
+  * read byte is not supported by the controller so this function reads
+  * 4 bytes as a cache and use it in the next calls.
+  */
+-uint8_t nand_read_byte_from_fifo(struct nand_chip *chip)
++static uint8_t nand_read_byte_from_fifo(struct nand_chip *chip)
+ {
+ 	uint8_t ret_val;
+ 	struct nand_data *nand = nand_get_controller_data(chip);
+@@ -350,7 +350,7 @@ uint8_t nand_read_byte_from_fifo(struct nand_chip *chip)
+  * writing buffer to the nand device.
+  * this func will wait for the write to be complete
+  */
+-void nand_write_buff(struct nand_chip *chip, const uint8_t *buf, int len)
++static void nand_write_buff(struct nand_chip *chip, const uint8_t *buf, int len)
+ {
+ 	uint32_t cw_size = chip->ecc.size;
+ 	uint32_t cw_count;
+@@ -423,7 +423,7 @@ static inline int is_empty_oob(uint8_t *oob, int len)
+  * read page with HW ecc support (corrected and uncorrected stat will be
+  * updated).
+  */
+-int ecc_read_page(struct nand_chip *chip,
++static int ecc_read_page(struct nand_chip *chip,
+ 		  uint8_t *buf, int oob_required, int page)
+ {
+ 	struct nand_data *nand = nand_get_controller_data(chip);
+@@ -501,7 +501,7 @@ int ecc_read_page(struct nand_chip *chip,
+ 	return 0;
+ }
+ 
+-int ecc_read_subpage(struct nand_chip *chip,
++static int ecc_read_subpage(struct nand_chip *chip,
+ 		     uint32_t offs, uint32_t len, uint8_t *buf, int page)
+ {
+ 	pr_err("ERROR: read subpage not supported!\n");
+@@ -511,7 +511,7 @@ int ecc_read_subpage(struct nand_chip *chip,
+  * program page with HW ecc support.
+  * this function is called after the commands and adderess for this page sent.
+  */
+-int ecc_write_page(struct nand_chip *chip,
++static int ecc_write_page(struct nand_chip *chip,
+ 		   const uint8_t *buf, int oob_required, int page)
+ {
+ 	struct nand_data *nand = nand_get_controller_data(chip);
+@@ -731,7 +731,7 @@ static void nand_onfi_config_set(
+ 	struct onfi_params *onfi = chip->parameters.onfi;
+ 	enum al_nand_device_page_size onfi_page_size;
+ 	int i;
+-	uint16_t async_timing_mode = onfi->async_timing_mode;
++	uint16_t async_timing_mode = onfi ? onfi->sdr_timing_modes : 0;
+ 
+ 	/* Addressing RMN: 2903 */
+ 	device_properties->timingMode = AL_NAND_DEVICE_TIMING_MODE_MANUAL;
+@@ -950,7 +950,7 @@ static int al_nand_probe(struct platform_device *pdev)
+ 	return ret;
+ }
+ 
+-static int al_nand_remove(struct platform_device *pdev)
++static void al_nand_remove(struct platform_device *pdev)
+ {
+ 	struct nand_data *nand_dat = dev_get_drvdata(&pdev->dev);
+ 
+@@ -960,8 +960,6 @@ static int al_nand_remove(struct platform_device *pdev)
+ 	nand_cleanup(&nand_dat->chip);
+ 
+ 	kfree(nand_dat);
+-
+-	return 0;
+ }
+ 
+ static const struct of_device_id al_nand_match[] = {
+@@ -972,7 +970,6 @@ static const struct of_device_id al_nand_match[] = {
+ static struct platform_driver al_nand_driver = {
+ 	.driver = {
+ 		.name = "al,alpine-nand",
+-		.owner = THIS_MODULE,
+ 		.of_match_table = al_nand_match,
+ 	},
+ 	.probe = al_nand_probe,
+-- 
+2.47.3
+

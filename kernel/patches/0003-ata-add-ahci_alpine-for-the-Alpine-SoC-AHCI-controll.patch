@@ -1,0 +1,430 @@
+From 78893b6cf4d6b8a87aef2fae764a0ecec57619c5 Mon Sep 17 00:00:00 2001
+From: Pierre Bourdon <delroth@gmail.com>
+Date: Mon, 7 Dec 2026 20:47:14 -0800
+Subject: [PATCH 03/20] ata: add ahci_alpine for the Alpine SoC AHCI
+ controllers with MSI-X
+
+The SATA controllers inside Annapurna Labs Alpine SoCs signal each
+port on its own MSI-X vector (table entries 3..3+N, group B of the
+controller's I/O fabric interrupt controller), and the IOFIC must be
+set up and re-armed after each interrupt (auto-mask). The generic ahci
+driver drives them with a single shared INTx (board_ahci_al,
+AHCI_HFLAG_NO_MSI).
+
+Add a small PCI driver that does the IOFIC setup and per-port MSI-X,
+and teach libahci to accept a per-port interrupt handler
+(hpriv->multi_irq_handler) and export ahci_port_intr() for it. ahci
+steps aside for these devices when this driver is enabled.
+
+Based on the Annapurna Labs changes in QNAP's 4.2.8 kernel. Originally
+written by Pierre Bourdon for linux-qnap-tsx32x (6.0.6 and 6.12.12).
+Forward-ported to 7.3:
+
+ - pcim_iomap_regions_request_all()/pcim_iomap_table() are gone; use
+   pcim_request_all_regions() and pcim_iomap(),
+ - keep the msix_entry array in hpriv->plat_data and return the stored
+   vector per port, as the vendor driver did, instead of
+   pci_irq_vector(dev, 3 + port),
+ - the scsi_host_template is const,
+ - if MSI-X cannot be enabled (or use_msix=0 is passed), fall back to
+   the legacy INTx that ahci uses for this device instead of failing
+   the probe, so disks stay reachable while MSI-X is debugged,
+ - Kconfig: depend on PCI_MSI, allow COMPILE_TEST.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/ata/Kconfig       |  13 ++
+ drivers/ata/Makefile      |   1 +
+ drivers/ata/ahci.c        |   6 +
+ drivers/ata/ahci.h        |   4 +
+ drivers/ata/ahci_alpine.c | 254 ++++++++++++++++++++++++++++++++++++++
+ drivers/ata/libahci.c     |   9 +-
+ 6 files changed, 285 insertions(+), 2 deletions(-)
+ create mode 100644 drivers/ata/ahci_alpine.c
+
+diff --git a/drivers/ata/Kconfig b/drivers/ata/Kconfig
+index 8ef9398b7..e3de333c4 100644
+--- a/drivers/ata/Kconfig
++++ b/drivers/ata/Kconfig
+@@ -160,6 +160,19 @@ config SATA_AHCI_PLATFORM
+ 
+ 	  If unsure, say N.
+ 
++config AHCI_ALPINE
++	tristate "Amazon Annapurna Labs Alpine AHCI SATA support"
++	depends on PCI && PCI_MSI && (ARCH_ALPINE || COMPILE_TEST)
++	select SATA_HOST
++	help
++	  This option enables support for the AHCI SATA controllers built
++	  into Amazon Annapurna Labs Alpine SoCs. They sit on the SoC's
++	  internal PCIe bus and deliver one MSI-X vector per port through
++	  the SoC I/O fabric interrupt controller, which the generic AHCI
++	  driver does not program.
++
++	  If unsure, say N.
++
+ config AHCI_BRCM
+ 	tristate "Broadcom AHCI SATA support"
+ 	depends on ARCH_BRCMSTB || BMIPS_GENERIC || ARCH_BCM_NSP || \
+diff --git a/drivers/ata/Makefile b/drivers/ata/Makefile
+index 55b89c09d..94372e1f6 100644
+--- a/drivers/ata/Makefile
++++ b/drivers/ata/Makefile
+@@ -14,6 +14,7 @@ obj-$(CONFIG_SATA_GEMINI)	+= sata_gemini.o
+ obj-$(CONFIG_SATA_SIL24)	+= sata_sil24.o
+ obj-$(CONFIG_SATA_DWC)		+= sata_dwc_460ex.o
+ obj-$(CONFIG_SATA_HIGHBANK)	+= sata_highbank.o libahci.o
++obj-$(CONFIG_AHCI_ALPINE)	+= ahci_alpine.o libahci.o
+ obj-$(CONFIG_AHCI_BRCM)		+= ahci_brcm.o libahci.o libahci_platform.o
+ obj-$(CONFIG_AHCI_CEVA)		+= ahci_ceva.o libahci.o libahci_platform.o
+ obj-$(CONFIG_AHCI_DA850)	+= ahci_da850.o libahci.o libahci_platform.o
+diff --git a/drivers/ata/ahci.c b/drivers/ata/ahci.c
+index fdce36596..834115ac6 100644
+--- a/drivers/ata/ahci.c
++++ b/drivers/ata/ahci.c
+@@ -2891,6 +2891,12 @@ static int ahci_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
+ 	if (pdev->vendor == PCI_VENDOR_ID_MARVELL && !marvell_enable)
+ 		return -ENODEV;
+ 
++#if IS_ENABLED(CONFIG_AHCI_ALPINE)
++	/* Prefer the more specific Alpine driver if enabled. */
++	if (board_id == board_ahci_al)
++		return -ENODEV;
++#endif
++
+ 	/* Apple BIOS on MCP89 prevents us using AHCI */
+ 	if (is_mcp89_apple(pdev))
+ 		ahci_mcp89_apple_enable(pdev);
+diff --git a/drivers/ata/ahci.h b/drivers/ata/ahci.h
+index b57cca352..52907eded 100644
+--- a/drivers/ata/ahci.h
++++ b/drivers/ata/ahci.h
+@@ -374,6 +374,9 @@ struct ahci_host_priv {
+ 	int			(*stop_engine)(struct ata_port *ap);
+ 
+ 	irqreturn_t 		(*irq_handler)(int irq, void *dev_instance);
++	/* per-port handler for multi-MSI(-X); defaults to libahci's own */
++	irqreturn_t		(*multi_irq_handler)(int irq,
++						     void *dev_instance);
+ 
+ 	/* only required for per-port MSI(-X) support */
+ 	int			(*get_irq_vector)(struct ata_host *host,
+@@ -451,6 +454,7 @@ int ahci_host_activate(struct ata_host *host, const struct scsi_host_template *s
+ void ahci_error_handler(struct ata_port *ap)
+ 	__must_hold(&ap->host->eh_mutex);
+ u32 ahci_handle_port_intr(struct ata_host *host, u32 irq_masked);
++void ahci_port_intr(struct ata_port *ap);
+ 
+ static inline void __iomem *__ahci_port_base(struct ahci_host_priv *hpriv,
+ 					     unsigned int port_no)
+diff --git a/drivers/ata/ahci_alpine.c b/drivers/ata/ahci_alpine.c
+new file mode 100644
+index 000000000..4cd0dcd8c
+--- /dev/null
++++ b/drivers/ata/ahci_alpine.c
+@@ -0,0 +1,254 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Amazon Annapurna Labs Alpine AHCI SATA driver.
++ * Copyright 2020 Pierre Bourdon <delroth@gmail.com>
++ *
++ * Based on AHCI driver modifications in Annapurna Labs' 4.2.8 kernel fork
++ * released by QNAP.
++ */
++
++#include <linux/bits.h>
++#include <linux/device.h>
++#include <linux/kernel.h>
++#include <linux/libata.h>
++#include <linux/module.h>
++#include <linux/msi.h>
++#include <linux/pci.h>
++#include <scsi/scsi_host.h>
++#include "ahci.h"
++
++#define DRV_NAME "ahci-alpine"
++#define DRV_VERSION "1.0"
++
++static bool use_msix = true;
++module_param(use_msix, bool, 0444);
++MODULE_PARM_DESC(use_msix,
++		 "Use per-port MSI-X vectors (default true); false forces legacy INTx");
++
++enum {
++	AHCI_PCI_BAR			= 5,
++
++	/* MSI-X entries 0-2 are reserved. */
++	AL_INT_MSIX_RX_COMPLETION_START	= 3,
++
++	IOFIC_BASE			= 0x2000,
++	IOFIC_GROUP_B_INT_MASK_CLEAR	= 0x58,
++	IOFIC_GROUP_B_INT_CTRL		= 0x68,
++
++	/* INT_CTRL bits */
++	INT_CTRL_CLEAR_ON_READ		= (1 << 0),
++	INT_CTRL_AUTO_MASK		= (1 << 1),
++	INT_CTRL_AUTO_CLEAR		= (1 << 2),
++	INT_CTRL_SET_ON_POSEDGE		= (1 << 3),
++	INT_CTRL_MOD_RES_MASK		= 0x0F000000,
++	INT_CTRL_MOD_RES_SHIFT		= 24,
++
++	/* Moderation timer resolution, ~16us. */
++	MOD_RES_VAL			= 15,
++};
++
++/*
++ * Unmasks interrupts for ports [from, to].
++ */
++static void ahci_alpine_unmask_interrupts(struct ahci_host_priv *hpriv,
++					  int from, int to)
++{
++	void __iomem *iofic_base = hpriv->mmio + IOFIC_BASE;
++	writel(~GENMASK(to, from), iofic_base + IOFIC_GROUP_B_INT_MASK_CLEAR);
++}
++
++struct ahci_alpine_priv {
++	struct msix_entry msix_entries[AHCI_MAX_PORTS];
++};
++
++/*
++ * Sets up the interrupt controller on the I/O fabric bus master, then
++ * allocates interrupts, properly skipping reserved MSI-X entries.
++ */
++static int ahci_alpine_init_msix(struct pci_dev *pdev, unsigned int nr_ports,
++				 struct ahci_host_priv *hpriv)
++{
++	void __iomem *iofic_base = hpriv->mmio + IOFIC_BASE;
++	struct ahci_alpine_priv *apriv = hpriv->plat_data;
++	struct msix_entry *msix_entries = apriv->msix_entries;
++	int i, rc, ctrl;
++
++	if (nr_ports > AHCI_MAX_PORTS)
++		return -EINVAL;
++
++	ctrl = INT_CTRL_CLEAR_ON_READ | INT_CTRL_AUTO_MASK |
++	       INT_CTRL_AUTO_CLEAR | INT_CTRL_SET_ON_POSEDGE |
++	       (MOD_RES_VAL << INT_CTRL_MOD_RES_SHIFT);
++	writel(ctrl, iofic_base + IOFIC_GROUP_B_INT_CTRL);
++
++	for (i = 0; i < nr_ports; ++i) {
++		msix_entries[i].entry = AL_INT_MSIX_RX_COMPLETION_START + i;
++	}
++	rc = pci_enable_msix_exact(pdev, msix_entries, nr_ports);
++	if (rc) {
++		dev_info(&pdev->dev, "failed to enable MSI-X, err %d\n", rc);
++		return rc;
++	}
++
++	ahci_alpine_unmask_interrupts(hpriv, 0, nr_ports - 1);
++	return 0;
++}
++
++/*
++ * Port N uses MSI-X table entry 3 + N. Return the Linux IRQ that
++ * pci_enable_msix_exact() stored for it, as the vendor driver does, so
++ * the lookup does not depend on how pci_irq_vector() indexes a sparse
++ * MSI-X allocation.
++ */
++static int ahci_alpine_get_irq_vector(struct ata_host *host, int port)
++{
++	struct ahci_host_priv *hpriv = host->private_data;
++	struct ahci_alpine_priv *apriv = hpriv->plat_data;
++
++	return apriv->msix_entries[port].vector;
++}
++
++static irqreturn_t ahci_alpine_irq_handler(int irq, void *dev_instance)
++{
++	struct ata_port *ap = dev_instance;
++	struct ahci_host_priv *hpriv = ap->host->private_data;
++
++	spin_lock(ap->lock);
++	ahci_port_intr(ap);
++	spin_unlock(ap->lock);
++
++	writel(1 << ap->port_no, hpriv->mmio + HOST_IRQ_STAT);
++	ahci_alpine_unmask_interrupts(hpriv, ap->port_no, ap->port_no);
++
++	return IRQ_HANDLED;
++}
++
++static const struct ata_port_info ahci_alpine_ata_port_info = {
++	AHCI_HFLAGS(AHCI_HFLAG_NO_PMP | AHCI_HFLAG_MULTI_MSI),
++	.flags = AHCI_FLAG_COMMON,
++	.pio_mask = ATA_PIO4,
++	.udma_mask = ATA_UDMA6,
++	.port_ops = &ahci_ops,
++};
++
++static const struct scsi_host_template ahci_alpine_sht = {
++	AHCI_SHT("ahci-alpine"),
++};
++
++static int ahci_alpine_init_one(struct pci_dev *pdev,
++				const struct pci_device_id *ent)
++{
++	struct device *dev = &pdev->dev;
++	struct ata_port_info pi = ahci_alpine_ata_port_info;
++	const struct ata_port_info *ppi[] = { &pi, NULL };
++	struct ahci_host_priv *hpriv;
++	struct ata_host *host;
++	int rc, n_ports;
++
++	ata_print_version_once(dev, DRV_VERSION);
++
++	/* acquire resources */
++	rc = pcim_enable_device(pdev);
++	if (rc)
++		return rc;
++
++	/* AHCI controllers often implement SFF compatible interface.
++	 * Grab all PCI BARs just in case.
++	 */
++	rc = pcim_request_all_regions(pdev, DRV_NAME);
++	if (rc == -EBUSY)
++		pcim_pin_device(pdev);
++	if (rc)
++		return rc;
++
++	hpriv = devm_kzalloc(dev, sizeof(*hpriv), GFP_KERNEL);
++	if (!hpriv)
++		return -ENOMEM;
++	hpriv->flags = (unsigned long)pi.private_data;
++
++	hpriv->plat_data = devm_kzalloc(dev, sizeof(struct ahci_alpine_priv),
++					GFP_KERNEL);
++	if (!hpriv->plat_data)
++		return -ENOMEM;
++
++	hpriv->mmio = pcim_iomap(pdev, AHCI_PCI_BAR, 0);
++	if (!hpriv->mmio)
++		return -ENOMEM;
++
++	/* save initial config */
++	ahci_save_initial_config(dev, hpriv);
++
++	/* prepare host */
++	if (hpriv->cap & HOST_CAP_NCQ)
++		pi.flags |= ATA_FLAG_NCQ;
++
++	ahci_set_em_messages(hpriv, &pi);
++
++	n_ports = ahci_nr_ports(hpriv->cap);
++	host = ata_host_alloc_pinfo(dev, ppi, n_ports);
++	if (!host)
++		return -ENOMEM;
++	host->private_data = hpriv;
++
++	rc = use_msix ? ahci_alpine_init_msix(pdev, n_ports, hpriv) : -EPERM;
++	if (!rc) {
++		hpriv->get_irq_vector = ahci_alpine_get_irq_vector;
++		hpriv->multi_irq_handler = ahci_alpine_irq_handler;
++	} else {
++		/*
++		 * Fall back to the shared legacy interrupt, which is what the
++		 * generic ahci driver uses for this controller
++		 * (board_ahci_al, AHCI_HFLAG_NO_MSI). Slower, but it keeps
++		 * the disks reachable if the MSI-X path is broken.
++		 */
++		dev_warn(dev, "MSI-X %s (%d), using legacy INTx\n",
++			 use_msix ? "unavailable" : "disabled", rc);
++		hpriv->flags &= ~AHCI_HFLAG_MULTI_MSI;
++		hpriv->flags |= AHCI_HFLAG_NO_MSI;
++		rc = pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_INTX);
++		if (rc < 0)
++			return rc;
++		hpriv->irq = pci_irq_vector(pdev, 0);
++	}
++
++	/* initialize adapter */
++	rc = dma_set_mask_and_coherent(
++		dev, DMA_BIT_MASK((hpriv->cap & HOST_CAP_64) ? 64 : 32));
++	if (rc) {
++		dev_err(&pdev->dev, "DMA enable failed\n");
++		return rc;
++	}
++
++	rc = ahci_reset_controller(host);
++	if (rc)
++		return rc;
++
++	ahci_init_controller(host);
++	ahci_print_info(host, "SATA");
++
++	pci_set_master(pdev);
++
++	return ahci_host_activate(host, &ahci_alpine_sht);
++}
++
++static const struct pci_device_id ahci_alpine_pci_tbl[] = {
++	{ PCI_DEVICE(PCI_VENDOR_ID_AMAZON_ANNAPURNA_LABS, 0x0031),
++	  .class = PCI_CLASS_STORAGE_SATA_AHCI, .class_mask = 0xffffff },
++
++	{},
++};
++
++static struct pci_driver ahci_alpine_pci_driver = {
++	.name = DRV_NAME,
++	.id_table = ahci_alpine_pci_tbl,
++	.probe = ahci_alpine_init_one,
++	.remove = ata_pci_remove_one,
++};
++
++module_pci_driver(ahci_alpine_pci_driver);
++
++MODULE_DESCRIPTION("Amazon Annapurna Labs Alpine AHCI SATA driver");
++MODULE_AUTHOR("Pierre Bourdon <delroth@gmail.com>");
++MODULE_LICENSE("GPL");
++MODULE_DEVICE_TABLE(pci, ahci_alpine_pci_tbl);
++MODULE_ALIAS("ahci:alpine");
+diff --git a/drivers/ata/libahci.c b/drivers/ata/libahci.c
+index 222af8d9f..7cea35314 100644
+--- a/drivers/ata/libahci.c
++++ b/drivers/ata/libahci.c
+@@ -101,6 +101,7 @@ static ssize_t ahci_store_em_buffer(struct device *dev,
+ static ssize_t ahci_show_em_supported(struct device *dev,
+ 				      struct device_attribute *attr, char *buf);
+ static irqreturn_t ahci_single_level_irq_intr(int irq, void *dev_instance);
++static irqreturn_t ahci_multi_irqs_intr_hard(int irq, void *dev_instance);
+ 
+ static DEVICE_ATTR(ahci_host_caps, S_IRUGO, ahci_show_host_caps, NULL);
+ static DEVICE_ATTR(ahci_host_cap2, S_IRUGO, ahci_show_host_cap2, NULL);
+@@ -602,6 +603,9 @@ void ahci_save_initial_config(struct device *dev, struct ahci_host_priv *hpriv)
+ 
+ 	if (!hpriv->irq_handler)
+ 		hpriv->irq_handler = ahci_single_level_irq_intr;
++
++	if (!hpriv->multi_irq_handler)
++		hpriv->multi_irq_handler = ahci_multi_irqs_intr_hard;
+ }
+ EXPORT_SYMBOL_GPL(ahci_save_initial_config);
+ 
+@@ -1963,7 +1967,7 @@ static void ahci_handle_port_interrupt(struct ata_port *ap,
+ 	ahci_qc_complete(ap, port_mmio);
+ }
+ 
+-static void ahci_port_intr(struct ata_port *ap)
++void ahci_port_intr(struct ata_port *ap)
+ {
+ 	void __iomem *port_mmio = ahci_port_base(ap);
+ 	u32 status;
+@@ -1973,6 +1977,7 @@ static void ahci_port_intr(struct ata_port *ap)
+ 
+ 	ahci_handle_port_interrupt(ap, port_mmio, status);
+ }
++EXPORT_SYMBOL_GPL(ahci_port_intr);
+ 
+ static irqreturn_t ahci_multi_irqs_intr_hard(int irq, void *dev_instance)
+ {
+@@ -2747,7 +2752,7 @@ static int ahci_host_activate_multi_irqs(struct ata_host *host,
+ 			continue;
+ 		}
+ 
+-		rc = devm_request_irq(host->dev, irq, ahci_multi_irqs_intr_hard,
++		rc = devm_request_irq(host->dev, irq, hpriv->multi_irq_handler,
+ 				0, pp->irq_desc, host->ports[i]);
+ 
+ 		if (rc)
+-- 
+2.47.3
+

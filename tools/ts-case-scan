@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+"""ts-case-scan <manifests-dir | -> <out.json>: read-only name-collision scan for a ZFS dataset with
+normalization=formD (+ casesensitivity=insensitive). Input: the nas-backup manifests directory (JSON
+member lists) or NUL-separated paths on stdin (e.g. `find . -printf "%P\0"`). Per directory, reports
+names that collide under NFD + case fold, and names that collide under NFD alone. Prints counts only;
+the colliding names (private) go to <out.json>, never to git. Python casefold is a superset of ZFS's
+u8_textprep upper-casing, so 0 here means 0 on ZFS."""
+import json, sys, os, unicodedata, collections
+paths = set()
+src = sys.argv[1]
+if src == '-':
+    for p in sys.stdin.buffer.read().split(b'\0'):
+        if p: paths.add(p.decode('utf-8', 'surrogateescape').rstrip('/'))
+else:
+    for root, _, files in os.walk(src):
+        for f in files:
+            if f.endswith('.json'):
+                for m in json.load(open(os.path.join(root, f))):
+                    paths.add(m['path'].rstrip('/'))
+# add implicit parents
+allp = set()
+for p in paths:
+    parts = p.split('/')
+    for i in range(1, len(parts) + 1):
+        allp.add('/'.join(parts[:i]))
+bydir = collections.defaultdict(set)
+for p in allp:
+    d, _, n = p.rpartition('/')
+    bydir[d].add(n)
+def nfd(s): return unicodedata.normalize('NFD', s)
+ci, norm, nonutf8 = [], [], 0
+for d, names in bydir.items():
+    k1 = collections.defaultdict(list); k2 = collections.defaultdict(list)
+    for n in names:
+        try: n.encode('utf-8')
+        except UnicodeEncodeError: nonutf8 += 1; continue
+        k1[nfd(n)].append(n); k2[nfd(n).casefold()].append(n)
+    for g in k1.values():
+        if len(g) > 1: norm.append((d, sorted(g)))
+    for g in k2.values():
+        if len(g) > 1 and len({nfd(x) for x in g}) > 1: ci.append((d, sorted(g)))
+print(json.dumps({'paths': len(paths), 'dirs': len(bydir), 'names': len(allp),
+  'case_collisions': len(ci), 'formD_collisions': len(norm), 'non_utf8_names': nonutf8}))
+out = sys.argv[2]
+with open(out, 'w') as f:
+    json.dump({'case': ci, 'formD': norm}, f, indent=1)

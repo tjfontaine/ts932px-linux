@@ -1,0 +1,85 @@
+#!/bin/sh
+# ts-health: the health check of the booted A/B slot (started by ts-init).
+# From uptime 90 s it runs ts-status every 30 s. A sample is green when no check reports "fail" and
+# dropbear and fand are running. The slot is marked good only after HEALTH_SAMPLES (default 5)
+# green samples in a row, i.e. about 2 minutes of continuous health from uptime 90 s (review
+# finding 4: one sample let a slot that wedges at 2 min stay good). mark-good is retried until the
+# record takes it. After HEALTH_MARKER_S (default 600 s) of continuous health it also writes the
+# success marker `ts-boot:/boot-ok` (boot id, time, slot, version) that the QTS hook's jump counter
+# waits for, so a slot that dies between promotion and 10 minutes still counts as a failed jump.
+#
+# Only a slot that the initramfs picked from the record (/run/ts-may-mark-good) is ever marked
+# good: `ts.slot=a|b` on the command line boots a slot for a test without promoting it (finding 2).
+# A trial that is not healthy within HEALTH_WAIT_S (default 600 s; `ts.health_wait=<s>`) restarts
+# the box, so the next boot falls back to the last good slot (its try was counted at boot). The
+# reason goes to ts-state (/var/log/ts-health.log) first, so it survives the restart (finding 9).
+# A slot that is already good is never demoted here: failures are only logged.
+# Docker (dockerd answering) is reported by ts-status as `info` until the container role is real,
+# so it never fails a trial on its own.
+set -u
+LOG=/run/boot.log; TS_WHO=ts-health
+. /usr/lib/ts932px/ts-lib.sh
+WAIT=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^ts\.health_wait=\([0-9]*\)$/\1/p')   # test hook
+WAIT=${WAIT:-${HEALTH_WAIT_S:-600}}
+NEED=${HEALTH_SAMPLES:-5}; MARKER_S=${HEALTH_MARKER_S:-600}
+SLOT=$(cat /run/ts-slot 2>/dev/null) || exit 0
+TRIAL=0; [ -e /run/ts-trial ] && TRIAL=1
+MAY=0; [ -e /run/ts-may-mark-good ] && MAY=1
+HL=/var/log/ts-health.log
+up() { cut -d. -f1 /proc/uptime; }
+note() { say "$*"; echo "$(date -u +%FT%TZ) boot=$(cat /proc/sys/kernel/random/boot_id) slot=$SLOT $*" >> $HL 2>/dev/null; sync; }
+while [ "$(up)" -lt 90 ]; do sleep 5; done
+start=$(up); green=0; marked=0; green_since=
+[ $MAY = 1 ] || note "slot $SLOT forced on the command line (ts.slot=): health is reported, the record is not changed"
+while :; do
+  ts-status > /run/ts-health.last 2>&1
+  bad=$(grep ' fail ' /run/ts-health.last | cut -d' ' -f1 | tr '\n' ' ')
+  # qemu test rig only: `ts.health=ssh` on the command line judges SSH alone (no NAS hardware there)
+  grep -qw 'ts.health=ssh' /proc/cmdline && bad=
+  [ -s /run/dropbear.pid ] && kill -0 "$(cat /run/dropbear.pid)" 2>/dev/null || bad="$bad dropbear"
+  # (no pgrep in the image: its busybox lacks the applet)
+  grep -qw 'ts.health=ssh' /proc/cmdline || ps | grep -q '[/]usr/local/sbin/fand' || bad="$bad fand"
+  bad=$(echo $bad)
+  if [ -z "$bad" ]; then
+    green=$((green + 1)); [ -n "$green_since" ] || green_since=$(up)
+    if [ $marked = 0 ] && [ $green -ge "$NEED" ]; then
+      echo "healthy $(up) samples=$green" > /run/ts-health.state
+      if [ $MAY = 0 ]; then
+        marked=1; note "slot $SLOT healthy ($green samples); forced slot: not marked good"
+      elif ts-boot-record mark-good "$SLOT"; then
+        marked=1
+        note "slot $SLOT healthy ($(grep -qw ts.health=ssh /proc/cmdline && echo "qemu rig: SSH only" || echo "every ts-status check green"), $green samples): marked good$( [ $TRIAL = 1 ] && echo ', trial over')"
+      else
+        say "slot $SLOT healthy, but the slot record could not be written; retrying"
+      fi
+    elif [ $marked = 0 ]; then
+      echo "green $(up) samples=$green/$NEED" > /run/ts-health.state
+    fi
+    if [ $marked = 1 ] && [ $MAY = 1 ] && [ $(( $(up) - green_since )) -ge "$MARKER_S" ]; then
+      # success marker for the QTS hook's loop protection (written once per boot)
+      B=/run/ts/okmark; mkdir -p $B
+      if mount -t ext4 "$(partbyname ts-boot)" $B 2>/dev/null; then
+        # jump= echoes the QTS hook's per-jump nonce (ts.jump=<n> on the cmdline): the hook resets
+        # its failed-jump counter only when the marker carries the nonce of its last jump (no clock).
+        printf 'jump=%s\nboot_id=%s\ntime=%s\nslot=%s\nversion=%s\nuptime=%s\n' \
+          "$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^ts\.jump=//p')" "$(cat /proc/sys/kernel/random/boot_id)" \
+          "$(date -u +%s)" "$SLOT" "$(cat /usr/lib/ts932px/VERSION)" "$(up)" > $B/boot-ok.tmp && mv -f $B/boot-ok.tmp $B/boot-ok
+        sync; umount $B; touch /run/ts-boot-ok; note "slot $SLOT healthy for ${MARKER_S} s: boot-ok marker written"
+        exit 0
+      fi
+    fi
+  else
+    green=0; green_since=
+    [ $marked = 1 ] && say "slot $SLOT no longer green ($bad) after it was marked good (not demoted)"
+    echo "unhealthy $(up) $bad" > /run/ts-health.state
+  fi
+  if [ $marked = 0 ] && [ $(( $(up) - start )) -ge "$WAIT" ]; then
+    if [ $TRIAL = 1 ] && [ $MAY = 1 ]; then
+      note "slot $SLOT (trial) not healthy after $WAIT s (${bad:-not enough green samples}): restarting so the next boot falls back"
+      cp /run/ts-health.last /var/log/ts-health.last-failed 2>/dev/null; cp $LOG /var/log/boot-failed-trial.log 2>/dev/null
+      sync; reboot -f
+    fi
+    note "slot $SLOT not healthy after $WAIT s ($bad); it stays as it is (no demotion)"; exit 1
+  fi
+  sleep 30
+done

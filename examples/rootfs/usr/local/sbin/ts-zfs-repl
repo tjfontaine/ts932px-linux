@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""ts-zfs-repl: replicate datasets to another dataset on the box (crond, every 15 min).
+
+Generic (names no app): every filesystem with a LOCAL user property
+    ts932px:repl=<target dataset>
+gets a snapshot <src>@repl-YYYY-mm-dd-HHMM (UTC) and is sent into <target>:
+  - first run: a full send of that snapshot;
+  - then: `zfs send -I <newest common repl snapshot> <new>` (common = same snapshot guid on both).
+Sends are NOT raw: the target is re-encrypted with its own parent's key (a replica under
+tank/private opens with tank's key, without the source pool's key). Targets are received with
+readonly=on canmount=noauto ts932px:snap=none ts932px:repl_source=<src>; never with -F, never
+-R: a target that diverged or lost its common snapshot is reported, not overwritten.
+
+Retention (only repl-* snapshots, only of the dataset itself, never recursive):
+  target: the newest KEEP (96 = 24 h) plus the oldest of each UTC day for DAYS (14) days;
+  source: the newest SRC_KEEP (4) of those at or before the newest common one (newer ones, from a
+          failed send, stay until a send succeeds).
+
+Metrics (/run/ts-metrics/repl.prom), read from the TARGET side (datasets with
+ts932px:repl_source), so a replica's age is still reported when the source pool is gone:
+  ts932px_repl_newest_timestamp_seconds{source,target}  creation of the newest replicated snapshot
+  ts932px_repl_snapshots{source,target}                  repl snapshots kept on the target
+  ts932px_repl_last_run_ok{source,target}                1/0 for this run (sources seen this run)
+  ts932px_repl_last_bytes{source,target}                 stream bytes sent this run
+  ts932px_repl_run_errors / ts932px_repl_run_timestamp_seconds
+Usage: ts-zfs-repl [-n]      -n: print what it would do
+       ts-zfs-repl status    one line per replica (age, count)
+"""
+import fcntl
+import os
+import subprocess
+import sys
+import time
+
+PROP = "ts932px:repl"
+SRCPROP = "ts932px:repl_source"
+PREFIX = "repl-"
+KEEP = int(os.environ.get("TS_REPL_KEEP", "96"))
+DAYS = int(os.environ.get("TS_REPL_DAYS", "14"))
+SRC_KEEP = int(os.environ.get("TS_REPL_SRC_KEEP", "4"))
+METRICS_DIR = os.environ.get("NAS_METRICS", "/run/ts-metrics")
+LOCK = os.environ.get("TS_REPL_LOCK", "/run/ts-zfs-repl.lock")
+LOG = "/var/log/ts-nas.log"
+
+
+def log(msg):
+    try:
+        up = open("/proc/uptime").read().split()[0]
+    except OSError:
+        up = "?"
+    line = "[ts-zfs-repl %s] %s\n" % (up, msg)
+    for path in (LOG, "/dev/kmsg"):
+        try:
+            with open(path, "a") as f:
+                f.write(line)
+        except OSError:
+            pass
+    sys.stderr.write(line)
+
+
+def zfs(*args, check=True):
+    p = subprocess.run(["zfs"] + list(args), capture_output=True, text=True, timeout=600)
+    if check and p.returncode != 0:
+        raise RuntimeError("zfs %s: %s" % (" ".join(args), p.stderr.strip()))
+    return p.stdout
+
+
+def exists(ds):
+    return subprocess.run(["zfs", "list", "-H", "-o", "name", ds], capture_output=True).returncode == 0
+
+
+def parse_props(text):
+    """`zfs get -H -p -o name,value` lines -> [(name, value)], skipping '-' values."""
+    out = []
+    for ln in text.splitlines():
+        f = ln.split("\t")
+        if len(f) == 2 and f[1] not in ("", "-"):
+            out.append((f[0], f[1]))
+    return out
+
+
+def parse_snaps(text):
+    """`zfs list -H -p -t snapshot -o name,creation,guid -s creation -d 1 <ds>` -> repl snapshots,
+    oldest first, as (name, creation, guid)."""
+    out = []
+    for ln in text.splitlines():
+        f = ln.split("\t")
+        if len(f) == 3 and "@" in f[0] and f[0].split("@", 1)[1].startswith(PREFIX):
+            out.append((f[0], int(f[1]), f[2]))
+    return out
+
+
+def snaps(ds):
+    return parse_snaps(zfs("list", "-H", "-p", "-t", "snapshot", "-o", "name,creation,guid",
+                           "-s", "creation", "-d", "1", ds, check=False))
+
+
+def newest_common(src, tgt):
+    """Newest source snapshot whose guid is also on the target, or None."""
+    guids = {g for _, _, g in tgt}
+    for s in reversed(src):
+        if s[2] in guids:
+            return s
+    return None
+
+
+def target_prune(tsnaps, now, keep=KEEP, days=DAYS):
+    """Names of target repl snapshots to destroy: all but the newest `keep` and the oldest one of
+    each UTC day of the last `days` days. The newest is never destroyed."""
+    if not tsnaps:
+        return []
+    keepset = {s[0] for s in tsnaps[-keep:]} if keep > 0 else set()
+    keepset.add(tsnaps[-1][0])
+    seen = set()
+    for name, cr, _ in tsnaps:
+        if now - cr > days * 86400:
+            continue
+        day = time.strftime("%Y-%m-%d", time.gmtime(cr))
+        if day not in seen:
+            seen.add(day)
+            keepset.add(name)
+    return [s[0] for s in tsnaps if s[0] not in keepset]
+
+
+def source_prune(ssnaps, common, keep=SRC_KEEP):
+    """Names of source repl snapshots to destroy: of those at or before `common` (by creation
+    order), all but the newest `keep`; common itself is always kept. Without a common one, none."""
+    if common is None:
+        return []
+    names = [s[0] for s in ssnaps]
+    if common[0] not in names:
+        return []
+    upto = ssnaps[:names.index(common[0]) + 1]
+    keep = max(keep, 1)
+    return [s[0] for s in upto[:-keep]]
+
+
+def check_target(src, tgt):
+    """Refuse targets that make no sense (same dataset, nested in the source or vice versa)."""
+    if tgt == src or tgt.startswith(src + "/") or src.startswith(tgt + "/"):
+        return "target %s overlaps source %s" % (tgt, src)
+    if "@" in tgt or "/" not in tgt:
+        return "bad target name %s" % tgt
+    return None
+
+
+def pipe(send_args, recv_args):
+    """zfs send ... | zfs recv ...; returns bytes moved; raises on failure."""
+    s = subprocess.Popen(["zfs"] + send_args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    r = subprocess.Popen(["zfs"] + recv_args, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    n = 0
+    try:
+        while True:
+            b = s.stdout.read(1 << 20)
+            if not b:
+                break
+            r.stdin.write(b)
+            n += len(b)
+    except BrokenPipeError:
+        pass
+    finally:
+        try:
+            r.stdin.close()
+        except BrokenPipeError:
+            pass
+    serr = s.stderr.read().decode(errors="replace").strip()
+    rerr = r.stderr.read().decode(errors="replace").strip()
+    if s.wait() != 0 or r.wait() != 0:
+        raise RuntimeError("send rc=%s (%s) recv rc=%s (%s)" % (s.returncode, serr, r.returncode, rerr))
+    return n
+
+
+def replicate(src, tgt, stamp, dry):
+    """One source -> target round. Returns bytes sent."""
+    bad = check_target(src, tgt)
+    if bad:
+        raise RuntimeError(bad)
+    parent = tgt.rsplit("/", 1)[0]
+    if not exists(parent):
+        raise RuntimeError("target parent %s does not exist (pool not imported?)" % parent)
+    new = "%s@%s%s" % (src, PREFIX, stamp)
+    texists = exists(tgt)
+    tsn = snaps(tgt) if texists else []
+    if texists:
+        if zfs("get", "-H", "-o", "value", SRCPROP, tgt).strip() != src:
+            raise RuntimeError("%s exists and is not a replica of %s (%s differs): not touching it" % (tgt, src, SRCPROP))
+        common = newest_common(snaps(src), tsn)
+        if common is None:
+            raise RuntimeError("%s has no snapshot in common with %s: re-seed by hand" % (tgt, src))
+    if dry:
+        print("would snapshot %s and send it to %s (%s)" % (new, tgt, "incremental" if texists else "full"))
+        return 0
+    if not any(s[0] == new for s in snaps(src)):
+        zfs("snapshot", new)
+    if not texists:
+        n = pipe(["send", new], ["recv", "-u", "-o", "readonly=on", "-o", "canmount=noauto",
+                                 "-o", "ts932px:snap=none", "-o", "%s=%s" % (SRCPROP, src), tgt])
+        log("%s: full send to %s, %d bytes" % (new, tgt, n))
+    else:
+        if common[0] == new:
+            return 0
+        n = pipe(["send", "-I", "@" + common[0].split("@", 1)[1], new], ["recv", "-u", tgt])
+    # prune
+    now = int(time.time())
+    tsn = snaps(tgt)
+    for name in target_prune(tsn, now):
+        zfs("destroy", name)
+    ssn = snaps(src)
+    for name in source_prune(ssn, newest_common(ssn, tsn)):
+        zfs("destroy", name)
+    return n
+
+
+def replicas():
+    """[(target, source)] from the target side."""
+    return [(t, s) for t, s in parse_props(zfs("get", "-H", "-p", "-s", "local", "-o", "name,value",
+                                                 "-t", "filesystem", SRCPROP, check=False))]
+
+
+def metrics(results, errors):
+    lines = []
+
+    def fam(name, help_):
+        lines.append("# HELP %s %s" % (name, help_))
+        lines.append("# TYPE %s gauge" % name)
+    reps = replicas()
+    data = [(t, s, snaps(t)) for t, s in reps]
+    fam("ts932px_repl_newest_timestamp_seconds", "Creation time of the newest replicated snapshot on the target (0 = none).")
+    for t, s, sn in data:
+        lines.append('ts932px_repl_newest_timestamp_seconds{source="%s",target="%s"} %d' % (s, t, sn[-1][1] if sn else 0))
+    fam("ts932px_repl_snapshots", "Replication snapshots kept on the target.")
+    for t, s, sn in data:
+        lines.append('ts932px_repl_snapshots{source="%s",target="%s"} %d' % (s, t, len(sn)))
+    fam("ts932px_repl_last_run_ok", "1 if this run replicated the source to the target.")
+    for (s, t), (ok, _) in sorted(results.items()):
+        lines.append('ts932px_repl_last_run_ok{source="%s",target="%s"} %d' % (s, t, ok))
+    fam("ts932px_repl_last_bytes", "Stream bytes sent for the source in this run.")
+    for (s, t), (_, n) in sorted(results.items()):
+        lines.append('ts932px_repl_last_bytes{source="%s",target="%s"} %d' % (s, t, n))
+    fam("ts932px_repl_run_errors", "Errors in the last ts-zfs-repl run.")
+    lines.append("ts932px_repl_run_errors %d" % errors)
+    fam("ts932px_repl_run_timestamp_seconds", "When ts-zfs-repl last ran.")
+    lines.append("ts932px_repl_run_timestamp_seconds %d" % int(time.time()))
+    os.makedirs(METRICS_DIR, exist_ok=True)
+    dst = os.path.join(METRICS_DIR, "repl.prom")
+    with open(dst + ".tmp", "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.replace(dst + ".tmp", dst)
+
+
+def status():
+    now = time.time()
+    reps = replicas()
+    if not reps:
+        print("no replicas")
+    for t, s in reps:
+        sn = snaps(t)
+        age = "never" if not sn else "%dm" % ((now - sn[-1][1]) // 60)
+        print("%s <- %s newest=%s snapshots=%d" % (t, s, age, len(sn)))
+    return 0
+
+
+def main(argv):
+    if len(argv) > 1 and argv[1] == "status":
+        return status()
+    dry = len(argv) > 1 and argv[1] == "-n"
+    lk = open(LOCK, "w")
+    try:
+        fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        log("another run is still going; skipping")
+        return 0
+    stamp = time.strftime("%Y-%m-%d-%H%M", time.gmtime())
+    results, errors = {}, 0
+    for src, tgt in parse_props(zfs("get", "-H", "-p", "-s", "local", "-o", "name,value",
+                                    "-t", "filesystem", PROP, check=False)):
+        try:
+            results[(src, tgt)] = (1, replicate(src, tgt, stamp, dry))
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            errors += 1
+            results[(src, tgt)] = (0, 0)
+            log("%s -> %s failed: %s" % (src, tgt, e))
+    if not dry:
+        metrics(results, errors)
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

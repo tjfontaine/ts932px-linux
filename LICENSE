@@ -1,0 +1,18 @@
+CC0 1.0 Universal (Public Domain Dedication)
+
+To the extent possible under law, the authors have waived all copyright and
+related or neighboring rights to the documentation, hardware knowledge,
+device trees, build scripts, tooling, and tests in this repository.
+
+You can copy, modify, distribute, and perform the work, even for commercial
+purposes, all without asking permission.
+
+Full text: https://creativecommons.org/publicdomain/zero/1.0/legalcode
+
+---
+
+Exception for Linux Kernel and Third-Party Patches:
+Patches under `kernel/patches/`, `kexec-mod-qts42/`, and `zfs-accel/` that
+modify or derive from the Linux kernel, OpenZFS, or other upstream projects
+are provided under the license of their respective upstream project
+(e.g., GPL-2.0-only for Linux kernel patches, CDDL-1.0 for OpenZFS patches).

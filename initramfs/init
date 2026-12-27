@@ -1,0 +1,311 @@
+#!/bin/busybox sh
+# First-boot initramfs for the TS-932PX on our own kernel (kexec'd from QTS).
+# Goals: get logs off the box without serial, give the house agent a key-only SSH shell,
+# and never touch the QTS disks' md arrays or filesystems.
+#
+# Order matters: network and SSH come up first, the disk logger runs in the background
+# (a disk read that never returns must not block the way in), and PID 1 itself pets the
+# watchdog from its main loop, so if init wedges the board warm-resets back into QTS.
+#
+# - Auto-return: unless someone logs in and touches /run/keep (which extends it), PID 1
+#   stops petting after KEEP_MIN minutes and the watchdog resets the box into QTS.
+# - Kernel log copies go to the log disk (the freed SSD partition named by GUID below),
+#   1 MiB slots at 512 MiB, every 10 s; ramoops from the previous kernel is copied once.
+# - Nothing here runs mdadm or touches QTS's md partitions. Disk writes go only to the log region
+#   and, for the A/B system, to the ts-boot partition's slot record.
+# - A/B system (since M1 step 2): once the SATA disks are up, init reads the slot record on the
+#   ts-boot partition (common/ts-slot: trial slot first, counting the try, else the last good
+#   slot), mounts that slot's read-only erofs image under a tmpfs overlay, stops its own helpers and
+#   switch_roots into the image's /sbin/ts-init with the watchdog still open on fd 3. No good slot,
+#   no ts-boot partition, a slot that won't mount, or `ts.slot=initramfs` on the command line: it
+#   stays here as before. `ts.slot=a|b` boots that slot without touching the record.
+# - Recovery mode (`ts.recovery=1`, set by recovery/build-recovery.sh in the copy-button uImage that
+#   U-Boot boots from NAND): there is no QTS to return to (a reset comes back here), so there is no
+#   auto-return deadline (PID 1 still pets, so a wedged init still resets the box), and a port with a
+#   link but no address after 45 s gets 169.254.100.100/16, QNAP's recovery address, for SSH over a
+#   direct cable. `ts-reinstall` (from the build host: tools/ts-reinstall) rewrites a slot from here.
+# - Stage-1 mode (`ts.stage1=1`, with ts.recovery=1, in the stage-1 uImage for NAND slot 1,
+#   recovery/build-stage1.sh): as recovery mode, but instead of switch_root it kexecs the slot's own
+#   kernel and initramfs (lib/ts-stage1.sh: RAM boot counter, jump counter, rescue-once, qts-once).
+# - Rescue mode (stage-1 v2/v3, 2026-12-12): the shim's rescue path (3 stage-1 starts that never
+#   finished, or ts-boot:/rescue-once) passes this initramfs plus an overlay holding /etc/ts-rescue
+#   (or `ts.rescue=1` on the command line). Disk-free: no SATA modules, no disk logger, no slot. As
+#   recovery mode otherwise (DHCP with QNAP's MACs, 169.254.100.100 after 45 s, key-only SSH, PID 1
+#   holds the SP805; `ts-reinstall` loads SATA itself). After RESCUE_SETTLE s (120) alive it clears
+#   the RAM counter and counts its visit; after RESCUE_RETRY s (1800) it restarts to try stage-1
+#   again, unless someone is logged in (the timer starts over) or this is the 3rd visit in a row
+#   (then it stays). Stage-1 resets the visit count when it kexecs a slot.
+/bin/busybox --install -s /bin
+export PATH=/bin:/sbin
+mkdir -p /proc /sys /dev /run /tmp /var/log /root /etc/dropbear
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+mkdir -p /dev/pts && mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /run
+mkdir -p /sys/fs/pstore && mount -t pstore pstore /sys/fs/pstore 2>/dev/null
+mkdir -p /sys/kernel/debug && mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null
+. /lib/ts-lib.sh
+
+KEEP_MIN=20
+RECOVERY=; grep -qw 'ts.recovery=1' /proc/cmdline && RECOVERY=1
+# Stage-1 mode (NAND slot 1; lib/ts-stage1.sh): kexec the A/B slot instead of switch_root.
+STAGE1=; grep -qw 'ts.stage1=1' /proc/cmdline && [ -f /lib/ts-stage1.sh ] && { STAGE1=1; . /lib/ts-stage1.sh; }
+# Rescue mode (header): the shim's overlay marker, or ts.rescue=1. Needs the counter functions.
+RESCUE=; { [ -e /etc/ts-rescue ] || grep -qw 'ts.rescue=1' /proc/cmdline; } && [ -f /lib/ts-stage1.sh ] &&
+  { RESCUE=1; RECOVERY=1; STAGE1=; . /lib/ts-stage1.sh; }
+LOG=/run/boot.log
+TS_WHO=init
+say "TS-932PX initramfs up: $(uname -r)"
+
+# 0b. Clock (logbook 1h). QTS keeps the RTC (ds1337) in local time, and the kernel's hctosys reads it
+# as UTC, so the clock starts hours off. (The kernel has no RTC char device or sysfs interface, so
+# hwclock can't re-read it.) If hctosys set the clock, take that wall-clock reading as local time
+# in ts.rtctz=<POSIX TZ> (default US Pacific, QTS's zone) and set the true UTC, before anything
+# mounts ts-state; chronyd in the image corrects the rest. Never writes the RTC.
+RTZ=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^ts\.rtctz=//p'); RTZ=${RTZ:-PST8PDT,M3.2.0,M11.1.0}
+# the RTC (i2c) probes a little after this init starts (box: 2.6 s): wait up to 5 s for hctosys
+i=0; while [ $i -lt 10 ] && ! dmesg | grep -q 'rtc.*setting system clock'; do sleep 0.5; i=$((i + 1)); done
+if dmesg | grep -q 'rtc.*setting system clock' && ! grep -qw ts.health=ssh /proc/cmdline &&
+   u=$(TZ=$RTZ date -d "$(date -u '+%Y-%m-%d %H:%M:%S')" +%s 2>/dev/null) && date -u -s "@$u" >/dev/null 2>&1; then
+  say "clock: RTC reading taken as local time ($RTZ): now $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+else
+  say "clock: left as is: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+fi
+
+# 1. Watchdog: hold it open from PID 1 (never closed, so no magic close). The kernel pets
+#    it until this open; from here PID 1's loop below must write at least every ~15 s.
+WD=0
+if [ -c /dev/watchdog ] && command exec 3>/dev/watchdog; then   # `command`: a failed open must not kill PID 1
+  WD=1; echo -n 1 >&3
+  say "watchdog: held by init; auto-return to QTS after ${KEEP_MIN} min unless /run/keep is touched"
+else
+  say "watchdog: could not open /dev/watchdog ($(ls -l /dev/watchdog* 2>&1 | tr '\n' ' '))"
+fi
+pet() { [ $WD = 1 ] && echo -n 1 >&3; }
+# busybox reboot/halt/poweroff (no -f) signal PID 1: TERM, USR1, USR2. All three restart the box (back
+# to QTS): never a power-off, which nobody could undo remotely (the kernel does the same, patch 0025).
+trap 'say "reboot requested"; sync; reboot -f' TERM
+trap 'say "halt/poweroff requested: restarting instead (no power-off on this box)"; sync; reboot -f' USR1 USR2
+
+# 1b. kdump capture kernel (ts.kdump=<slot>, /proc/vmcore): save the crashed kernel to ts-state
+#     (kdump-save), then restart into QTS. The watchdog is petted by a helper for at most
+#     KDUMP_MAX_S, so a hung save still ends in the watchdog reset.
+#     Network and key-only SSH come up first (no serial here): a failed save holds the box
+#     for KDUMP_HOLD_S so it can be inspected over SSH, then restarts.
+if grep -q 'ts\.kdump=' /proc/cmdline && [ ! -e /proc/vmcore ]; then
+  # booted as a capture kernel but there is no crashed kernel to save: never fall into the A/B boot
+  say "kdump: ts.kdump= on the command line but no /proc/vmcore: restarting"; sync; reboot -f
+fi
+if [ -e /proc/vmcore ] && grep -q 'ts\.kdump=' /proc/cmdline; then
+  KDUMP_MAX_S=900; KDUMP_HOLD_S=600
+  ( i=0; while [ $i -lt $((KDUMP_MAX_S / 5)) ]; do pet; sleep 5; i=$((i + 1)); done ) &
+  net_sysctls
+  dropbear -R -s -g -j -k -p 22 -P /run/dropbear.pid && say "kdump: dropbear listening on 22 (key only)"
+  netup &
+  nc=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^ts\.netcon=//p' | tr ',' ' ')
+  [ -n "$nc" ] && ( sleep 8; netcon $nc ) &
+  if sh /sbin/kdump-save; then
+    say "kdump: done, restarting"
+  else
+    say "kdump: save failed; holding ${KDUMP_HOLD_S} s for inspection over SSH, then restarting"
+    i=0; while [ $i -lt $KDUMP_HOLD_S ] && [ ! -e /run/kdump-go ]; do sleep 5; i=$((i + 5)); done
+  fi
+  sync; reboot -f
+fi
+
+# 2. Network: DHCP on every ethernet port that gets a link, then key-only SSH (see ts-lib.sh).
+net_sysctls
+# MAC fix (b): stage-1 and the rescue set QNAP's al_eth addresses (built into this initramfs, not in
+# git) before the first DHCP; al_eth keeps them in the controller, so the slot kexec'd next has them.
+[ -n "$STAGE1$RESCUE" ] && [ -s /etc/ts932px/macs ] && net_macs /etc/ts932px/macs
+say "net devices: $(ls /sys/class/net | tr '\n' ' ')"
+dropbear -R -s -g -j -k -p 22 -P /run/dropbear.pid && say "dropbear listening on 22 (key only)"
+netup & echo $! > /run/netup.pid
+# Recovery mode: link-local fallback (see the header). One port at a time holds the address.
+linklocal() {
+  while :; do
+    sleep 45
+    ip -4 addr | grep -q 'inet 169\.254\.100\.100/' && continue
+    for n in /sys/class/net/*; do
+      n=${n##*/}; [ "$n" = lo ] && continue
+      [ "$(cat /sys/class/net/$n/carrier 2>/dev/null)" = 1 ] || continue
+      ip -4 addr show dev "$n" | grep -q ' inet ' && continue
+      ip addr add 169.254.100.100/16 dev "$n" && say "recovery: no address on $n: added 169.254.100.100/16" && break
+    done
+  done
+}
+[ -n "$RECOVERY" ] && { linklocal & echo $! > /run/linklocal.pid; }
+
+# SATA drivers are modules in this build, loaded here in the background so a slow or broken
+# controller cannot keep init from running (built in, libata's async probe blocks init).
+# Legacy INTx first for the SoC AHCI; MSI-X is tested by hand over SSH.
+satamods() {
+  for m in libahci ahci_alpine ahci; do
+    [ -f /lib/modules/$m.ko ] || continue
+    case $m in ahci_alpine) a="use_msix=${AHCI_MSIX:-0}" ;; *) a= ;; esac
+    # <module>.<param>=<value> on the kernel command line, as modprobe would apply it
+    a="$a $(tr ' ' '\n' < /proc/cmdline | sed -n "s/^$m\.\([a-z_]*=[^ ]*\)$/\1/p" | tr '\n' ' ')"
+    if insmod /lib/modules/$m.ko $a 2>>$LOG; then say "insmod $m $a ok"; else say "insmod $m failed"; fi
+  done
+}
+if [ -n "$RESCUE" ]; then say "rescue: $(cat /etc/ts-rescue 2>/dev/null): disk-free (no SATA modules; ts-reinstall loads them)"
+else satamods & echo $! > /run/satamods.pid; fi
+
+# Fan policy: the qnap-mcu driver starts the fan at PWM 255; fand then follows the system,
+# CPU and drive temperatures (fail-safe to 255). See /sbin/fand.
+if [ -x /sbin/fand ]; then
+  setsid fand >/dev/null 2>&1 & echo $! > /run/fand.pid
+  say "fand started"
+fi
+
+# Hardware facts worth having in every snapshot.
+{ echo "--- gpio (fd88b000 = GPIO 32-39; 38 is PCIe PERST#) ---"
+  grep -A9 'fd88b000' /sys/kernel/debug/gpio 2>/dev/null | head -10
+  echo "--- pci ---"
+  for d in /sys/bus/pci/devices/*; do echo "${d##*/} $(cat $d/vendor 2>/dev/null):$(cat $d/device 2>/dev/null)"; done
+} >> $LOG 2>&1
+
+# 3. Disk logger, in the background (ts-lib.sh). Not in rescue mode (disk-free).
+if [ -z "$RESCUE" ]; then disklog & echo $! > /run/disklog.pid; say "init up; disk logger started in the background"
+else say "init up (rescue)"; fi
+
+# A console shell if anyone is ever on the serial line.
+setsid cttyhack sh -l >/dev/null 2>&1 & echo $! > /run/console.pid
+
+# 4. A/B slot: pick, mount and switch_root (see the header). Returns only if we stay here.
+SLOTSTATE=wait
+grep -qw 'ts.slot=initramfs' /proc/cmdline && { SLOTSTATE=done; say "slot: ts.slot=initramfs, staying in the initramfs"; }
+[ -n "$RESCUE" ] && SLOTSTATE=done
+FORCE=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^ts\.slot=\([ab]\)$/\1/p')
+stop_helpers() {
+  for p in dropbear netup linklocal satamods fand disklog console; do
+    [ -s /run/$p.pid ] && kill "$(cat /run/$p.pid)" 2>/dev/null
+  done
+  for p in /run/udhcpc.*.pid; do [ -s "$p" ] && kill "$(cat "$p")" 2>/dev/null; done
+  rm -f /run/dhcp.* /run/*.pid
+}
+slot_switch() {
+  BOOTDEV=$(partbyname ts-boot)
+  [ -n "$BOOTDEV" ] || return 1
+  mkdir -p /run/ts/boot /run/ts/lower /run/ts/state /run/ts/rw /newroot
+  if [ -n "$FORCE" ]; then
+    PICK=$FORCE; say "slot: ts.slot=$FORCE on the command line; the record is not changed"
+  else
+    pet; mount -t ext4 -o rw $BOOTDEV /run/ts/boot || { say "slot: cannot mount ts-boot ($BOOTDEV)"; return 1; }
+    sh /sbin/ts-slot show /run/ts/boot/slot.env | tr '\n' ' ' | sed 's/^/slot record before: /' | while read -r l; do say "$l"; done
+    PICK=$(sh /sbin/ts-slot boot /run/ts/boot/slot.env 2>/run/ts/why); WHY=$(cat /run/ts/why)
+    case "$WHY" in "trial $PICK, "*) touch /run/ts-trial ;; esac
+    say "slot: ${PICK:-none} ($WHY)"
+    # Only a slot chosen by the record may be marked good by its health check (review finding 2).
+    case "$PICK" in a|b) touch /run/ts-may-mark-good ;; esac
+  fi
+  pet
+  case "$PICK" in a|b) ;; *) say "slot: nothing to boot: staying in the initramfs"; umount /run/ts/boot 2>/dev/null; return 1 ;; esac
+  # A trial that cannot be mounted is marked bad now and the good slot boots in this same boot,
+  # instead of burning a try per boot in the initramfs (review finding 3).
+  while :; do
+    SYS=$(partbyname ts-sys-$PICK)
+    if [ -n "$SYS" ] && mount -t erofs -o ro "$SYS" /run/ts/lower; then
+      [ -x /run/ts/lower/sbin/ts-init ] && break
+      say "slot $PICK: no /sbin/ts-init in the image"; umount /run/ts/lower
+    else
+      say "slot $PICK: cannot mount the image ($SYS)"
+    fi
+    if [ -e /run/ts-trial ] && [ -z "$FORCE" ]; then
+      rm -f /run/ts-trial
+      PICK=$(sh /sbin/ts-slot fail-trial /run/ts/boot/slot.env $PICK 2>/run/ts/why); say "slot: ${PICK:-none} ($(cat /run/ts/why))"
+      case "$PICK" in a|b) continue ;; esac
+    fi
+    umount /run/ts/boot 2>/dev/null; rm -f /run/ts-may-mark-good; return 1
+  done
+  umount /run/ts/boot 2>/dev/null
+  pet
+  say "slot $PICK: image $(cat /run/ts/lower/usr/lib/ts932px/VERSION 2>/dev/null)"
+  [ -d /run/ts/lower/lib/modules/$(uname -r) ] || say "slot $PICK: WARNING: no modules for $(uname -r) in the image"
+  [ "$(cat /run/ts/lower/usr/lib/ts932px/kernel-uts 2>/dev/null)" = "$(uname -v)" ] ||
+    say "slot $PICK: WARNING: the image was built with another kernel build ($(cat /run/ts/lower/usr/lib/ts932px/kernel-uts 2>/dev/null)); running $(uname -v)"
+  STATE=$(partbyname ts-state)
+  pet   # the ts-state mount may replay its journal
+  if [ -n "$STATE" ] && mount -t ext4 -o rw,noatime "$STATE" /run/ts/state; then say "state: $STATE"
+  else say "state: none mounted ($STATE): nothing persists this boot"; fi
+  mount -t tmpfs -o mode=0755,size=2G tmpfs /run/ts/rw && mkdir -p /run/ts/rw/upper /run/ts/rw/work &&
+  mount -t overlay overlay -o lowerdir=/run/ts/lower,upperdir=/run/ts/rw/upper,workdir=/run/ts/rw/work /newroot ||
+    { say "slot $PICK: overlay failed"; umount /run/ts/state /run/ts/rw /run/ts/lower 2>/dev/null; return 1; }
+  echo $PICK > /run/ts-slot; echo $deadline > /run/ts/deadline
+  say "slot $PICK: switching root (watchdog stays open on fd 3; deadline uptime $deadline s)"
+  pet; stop_helpers; sync
+  for m in dev proc sys run; do mount --move /$m /newroot/$m; done
+  exec switch_root /newroot /sbin/ts-init
+}
+
+# 4. PID 1's loop: pet the watchdog every 5 s until the deadline; touching /run/keep
+#    (e.g. `touch /run/keep` over SSH) pushes the deadline KEEP_MIN minutes out again.
+deadline=$(( $(cut -d. -f1 /proc/uptime) + KEEP_MIN * 60 ))
+[ -n "$RECOVERY" ] && { deadline=4000000000; say "recovery mode (ts.recovery=1): no auto-return deadline; the watchdog still resets the box if init stops"; }
+# Timing code (`ts.timecode` on the kernel command line): with no other way out of the box,
+# init reports five facts through *when* it lets the watchdog reset it. At uptime 75 s it sets
+# N (bits below) and stops petting at uptime 90 + 30*N s; the switch syslog shows the reset.
+#   b0 ahci_alpine loaded   b1 a SATA disk (sd*) exists   b2 an eth device exists
+#   b3 an eth device has carrier   b4 an RTL8125 (10ec:8125) is on the PCI bus
+# Touching /run/keep over SSH cancels it (back to the normal KEEP_MIN deadline).
+grep -qw ts.timecode /proc/cmdline && TC=1
+if [ -n "$RESCUE" ]; then
+  RESCUE_SETTLE=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^ts\.rescue_settle=\([0-9]*\)$/\1/p'); RESCUE_SETTLE=${RESCUE_SETTLE:-120}
+  RESCUE_RETRY=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^ts\.rescue_retry=\([0-9]*\)$/\1/p'); RESCUE_RETRY=${RESCUE_RETRY:-1800}
+  rs_state=wait; rs_retry=$RESCUE_RETRY
+  say "rescue: counter $(s1_cnt_read), visits so far $(s1_visits_read); settles at ${RESCUE_SETTLE} s, retries stage-1 at ${RESCUE_RETRY} s unless someone is logged in or this is visit $S1_MAX_VISITS"
+fi
+while :; do
+  now=$(cut -d. -f1 /proc/uptime)
+  if [ -n "$RESCUE" ]; then
+    if [ $rs_state = wait ] && [ $now -ge $RESCUE_SETTLE ]; then
+      v=$(( $(s1_visits_read) + 1 )); s1_visits_set $v; s1_cnt_set 0
+      if [ $v -ge $S1_MAX_VISITS ]; then rs_state=stay; say "rescue: visit $v in a row: staying here (counter cleared: $(s1_cnt_read))"
+      else rs_state=retry; say "rescue: visit $v; counter cleared ($(s1_cnt_read)); stage-1 again at uptime $rs_retry s"; fi
+    fi
+    # someone logged in (a dropbear session process besides the listener) or /run/keep: start over
+    if [ $rs_state = retry ] && { [ "$(pidof dropbear | wc -w)" -gt 1 ] || [ -e /run/keep ]; }; then
+      [ -z "${rs_in:-}" ] && say "rescue: someone is logged in: the retry waits until $RESCUE_RETRY s after they leave"
+      rs_in=1; rs_retry=$((now + RESCUE_RETRY))
+    else
+      rs_in=
+    fi
+    if [ $rs_state = retry ] && [ $now -ge $rs_retry ]; then
+      rs_state=done; say "rescue: ${RESCUE_RETRY} s with nobody logged in: restarting to try stage-1 again"; sync; reboot -f
+    fi
+  fi
+  if [ "${TC:-}" = 1 ] && [ $now -ge 75 ]; then
+    N=0
+    grep -q '^ahci_alpine ' /proc/modules && N=$((N | 1))
+    ls /sys/block/ 2>/dev/null | grep -q '^sd' && N=$((N | 2))
+    ls /sys/class/net/ | grep -q '^eth' && N=$((N | 4))
+    grep -qx 1 /sys/class/net/eth*/carrier 2>/dev/null && N=$((N | 8))
+    grep -l 0x8125 /sys/bus/pci/devices/*/device >/dev/null 2>&1 && N=$((N | 16))
+    TC=done; deadline=$((90 + 30 * N)); say "timecode N=$N: reset due at uptime $deadline s + watchdog"
+  fi
+  if [ -e /run/keep ]; then
+    rm -f /run/keep; TC=done
+    [ -n "$RECOVERY" ] || { deadline=$(( now + KEEP_MIN * 60 )); say "deadline extended to uptime $deadline s"; }
+  fi
+  if [ $SLOTSTATE = wait ]; then
+    # disks up (ts-boot visible) and the disk logger has its slot, or 120 s gone
+    if { [ -n "$(partbyname ts-boot)" ] && { [ -s /run/logslot ] || [ $now -ge 60 ]; }; } || [ $now -ge 120 ]; then
+      SLOTSTATE=done; pet
+      if [ -n "$STAGE1" ]; then stage1_boot || say "stage1: staying in recovery mode (SSH, watchdog)"
+      else slot_switch || say "slot: staying in the initramfs (SSH, watchdog, auto-return)"; fi
+    fi
+  fi
+  if [ -e /run/wd-starve ]; then
+    # Test hook (watchdog -> kdump test): stop petting, as a wedged PID 1 would.
+    [ -z "${starving:-}" ] && { starving=1; say "wd-starve: not petting the watchdog (test)"; sync; }
+  elif [ $now -lt $deadline ]; then
+    pet
+  elif [ -z "${returning:-}" ]; then
+    # A deliberate return is a clean restart, not a starved watchdog (which now means a crash dump):
+    # log, sync, restart; the watchdog stays the backstop if the restart hangs (review finding 9).
+    returning=1; say "no keep-alive for ${KEEP_MIN} min: restarting into QTS"; sync
+    umount /run/ts/state 2>/dev/null; reboot -f
+  fi
+  sleep 5
+done

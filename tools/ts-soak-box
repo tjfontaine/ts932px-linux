@@ -1,0 +1,106 @@
+#!/bin/sh
+# ts-soak-box: the box side of tools/ts-soak. Runs ON THE BOX (busybox sh or dash), fed over SSH:
+#   ssh root@<nas> sh -s sample < ts-soak-box            one sample line, key=value (read-only)
+#   sh /run/ts-soak/ts-soak-box run <srv> <port>          the load loop (tools/ts-soak starts it)
+#   ssh root@<nas> sh -s stop < ts-soak-box               ask the load loop to stop after this step
+# Load, one round about every 10 minutes until /run/ts-soak/stop exists:
+#   network  iperf3 to the build host, 60 s each way, capped at 200 Mbit/s (SOAK_BPS): the build host sits behind
+#            the host's single 2.5G uplink, and full-rate bursts knocked the house's IKEA blind adapter
+#            (the build host43) offline (2026-12-10). Full-rate tests wait for the host's 10G port and never
+#            share the host's uplink with the house.
+#   HDDs     8 GiB O_DIRECT read at a random offset from each rotational disk, one at a time
+#            (READ ONLY: dd of=/dev/null; skips the disk named in /run/ts-soak/selftest)
+#   SSD      every 4th round a 1 GiB fio write+verify to ts-state (/var/lib/ts932px/soak), deleted
+#            after (about 35 GiB a day: far inside the 2 % wear budget)
+#   docker   a small container (ts-soak, restart unless-stopped) that hashes 64 MiB every 30 s
+# Never writes an HDD, never touches flash; the log is /var/log/ts-soak.log (ts-state).
+D=/run/ts-soak; L=/var/log/ts-soak.log
+log() { echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $*" >> $L; }
+hdds() { for b in /sys/block/sd*; do [ "$(cat $b/queue/rotational 2>/dev/null)" = 1 ] && echo ${b##*/}; done; }
+rnd() { od -An -N4 -tu4 /dev/urandom | tr -d ' '; }
+alive() { [ -s $D/load.pid ] && kill -0 "$(cat $D/load.pid)" 2>/dev/null; }
+
+load_loop() {
+  SRV=$1; P=$2; n=0
+  echo $$ > $D/load.pid; log "load start (iperf3 to $SRV:$P)"
+  if command -v docker >/dev/null; then
+    if ! docker inspect ts-soak >/dev/null 2>&1; then
+      # alpine from the registry, else a one-binary image of the box's static busybox (m7 had no
+      # CA bundle, so pulls failed; fixed in build-image.sh)
+      img=alpine; docker pull -q alpine >/dev/null 2>&1 || { img=local/busybox:soak
+        docker image inspect $img >/dev/null 2>&1 || { t=$(mktemp -d); mkdir -p $t/bin $t/dev $t/proc $t/sys $t/etc
+          cp /usr/bin/busybox $t/bin/; for a in sh head sha256sum sleep; do ln -s busybox $t/bin/$a; done
+          tar -C $t -c . | docker import - $img >/dev/null; rm -rf $t; }; }
+      docker run -d --name ts-soak --restart unless-stopped $img \
+        /bin/sh -c 'while :; do head -c 67108864 /dev/urandom | sha256sum >/dev/null; sleep 30; done' >/dev/null 2>&1
+    fi
+    log "docker: ts-soak $(docker inspect -f '{{.State.Status}}' ts-soak 2>/dev/null | head -1)"
+  fi
+  while [ ! -e $D/stop ]; do
+    n=$((n + 1))
+    for dir in "" -R; do
+      r=$(iperf3 -c "$SRV" -p "$P" -t 60 -b ${SOAK_BPS:-200M} $dir -f m 2>&1 | grep -E 'receiver$' | tail -1 | awk '{print $(NF-2)}')
+      log "round $n iperf3 ${dir:-tx} ${r:-failed} Mbit/s"; echo "${r:-0}" > $D/iperf${dir:-tx}
+    done
+    for d in $(hdds); do
+      [ -e $D/stop ] && break
+      [ "$(cat $D/selftest 2>/dev/null)" = "$d" ] && { log "round $n read $d skipped (self-test)"; continue; }
+      mib=$(( $(cat /sys/block/$d/size) / 2048 )); off=$(( $(rnd) % (mib - 8192) ))
+      t0=$(cut -d' ' -f1 /proc/uptime)
+      if dd if=/dev/$d of=/dev/null bs=1M count=8192 skip=$off iflag=direct 2>$D/dd.err; then
+        log "round $n read $d 8 GiB at ${off} MiB in $(awk -v a=$t0 -v b="$(cut -d' ' -f1 /proc/uptime)" 'BEGIN{printf "%.0f", b-a}') s"
+      else log "round $n read $d FAILED: $(tail -1 $D/dd.err)"; fi
+    done
+    if [ $((n % 4)) = 1 ] && command -v fio >/dev/null; then
+      mkdir -p /var/lib/ts932px/soak
+      if fio --name=soak --filename=/var/lib/ts932px/soak/f --size=1G --bs=128k --rw=write --direct=1 \
+           --verify=crc32c --do_verify=1 --output=$D/fio.out >/dev/null 2>&1; then log "round $n ssd 1 GiB write+verify ok"
+      else log "round $n ssd write+verify FAILED: $(grep -i err $D/fio.out | head -1)"; fi
+      rm -f /var/lib/ts932px/soak/f
+    fi
+    i=0; while [ $i -lt 30 ] && [ ! -e $D/stop ]; do sleep 10; i=$((i + 1)); done
+  done
+  log "load stop after round $n"; rm -f $D/load.pid
+}
+
+case "$1" in
+  run)  # foreground; tools/ts-soak copies this file to /run/ts-soak/ and starts it with setsid
+    mkdir -p $D; rm -f $D/stop
+    alive && { echo "load already running (pid $(cat $D/load.pid))"; exit 0; }
+    load_loop "$2" "$3"
+    ;;
+  stop) mkdir -p $D; touch $D/stop; alive && echo "load stops after the current step" || echo "no load running" ;;
+  sample)
+    up=$(cut -d. -f1 /proc/uptime)
+    b5=$(ls /sys/bus/pci/devices/0001:01:00.0/ata*/host*/target*/*/block 2>/dev/null | head -1)
+    b5s=$( [ -n "$b5" ] && cat /sys/block/$b5/size || echo 0)
+    st=$(od -An -tx2 -j6 -N2 /sys/bus/pci/devices/0001:01:00.0/config 2>/dev/null | tr -d ' ')
+    ta=$(( (0x${st:-0} >> 12) & 1 ))
+    nd=0; for b in /sys/block/sd*; do [ -e $b ] && nd=$((nd + 1)); done
+    dm=$(dmesg)
+    ata=$(echo "$dm" | grep -cE 'ata[0-9.]+:.*(exception|error|failed|hard resetting|link is slow|limiting SATA)')
+    pcie=$(echo "$dm" | grep -iE 'AER|pcie.*(error|fatal)|TAbort' | grep -vc 'AER: enabled')
+    abrt=$(echo "$dm" | grep -c 'UDMA in ABORT')
+    ioe=$(echo "$dm" | grep -cE 'I/O error|blk_update_request|critical medium')
+    oom=$(echo "$dm" | grep -ciE 'out of memory|oom-kill')
+    cpu=$(( $(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || echo 0) / 1000 ))
+    dt=; for h in /sys/class/hwmon/*; do [ "$(cat $h/name)" = drivetemp ] && dt="$dt$(( $(cat $h/temp1_input) / 1000 )),"; done
+    mh=; for h in /sys/class/hwmon/*; do [ "$(cat $h/name)" = qnapmcu ] && mh=$h; done
+    fan="rpm=$(cat $mh/fan1_input 2>/dev/null) pwm=$(cat $mh/pwm1 2>/dev/null) sys=$(( $(cat $mh/temp1_input 2>/dev/null || echo 0) / 1000 ))"
+    s=/sys/class/net/eth1/statistics
+    e1="eth1=car$(cat /sys/class/net/eth1/carrier 2>/dev/null),rx$(cat $s/rx_bytes 2>/dev/null),tx$(cat $s/tx_bytes 2>/dev/null),err$(( $(cat $s/rx_errors 2>/dev/null || echo 0) + $(cat $s/tx_errors 2>/dev/null || echo 0) ))"
+    ma=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
+    fails=$(grep ' fail ' /run/ts-health.last 2>/dev/null | cut -d' ' -f1 | tr '\n' ',')
+    syn=$(chronyc -n tracking 2>/dev/null | awk -F': *' '/Leap status/{print ($2=="Normal")?"synced":"unsynced"}')
+    off=$(chronyc -n tracking 2>/dev/null | awk '/^System time/{print $4 ($6=="slow"?"-":"+")}')
+    ld=$(awk '{print $1}' /proc/loadavg)
+    load=$(alive && echo run || echo none)
+    dk=$(docker inspect -f '{{.State.Status}}' ts-soak 2>/dev/null | head -1); dk=${dk:-none}
+    echo "epoch=$(date +%s) up=$up slot=$(cat /run/ts-slot 2>/dev/null) ver=$(cat /usr/lib/ts932px/VERSION 2>/dev/null)" \
+      "boot=$(cut -c1-8 /proc/sys/kernel/random/boot_id) disks=$nd bay5=${b5:-none}:$b5s bay5_tabort=$ta" \
+      "ata_err=$ata pcie_err=$pcie eth_abort=$abrt io_err=$ioe oom=$oom cpu=${cpu}C drives=${dt%,} $fan $e1" \
+      "memavail=${ma}M load=$ld clock=${syn:-?}:${off:-?} fails=${fails:-none} soakload=$load docker=$dk" \
+      "selftest=$(cat $D/selftest 2>/dev/null || echo none) iperf=$(cat $D/iperftx 2>/dev/null || echo -)/$(cat $D/iperf-R 2>/dev/null || echo -)"
+    ;;
+  *) sed -n '2,13p' "$0"; exit 2 ;;
+esac

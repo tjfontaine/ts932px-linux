@@ -1,0 +1,279 @@
+From cbc2c4e3827b560c0208e61ee06176219a0cfa96 Mon Sep 17 00:00:00 2001
+From: Timothy J Fontaine <tjfontaine@atxconsulting.com>
+Date: Mon, 7 Dec 2026 21:38:47 -0800
+Subject: [PATCH 16/20] net: al_eth: SFP+ path fixes from a review against
+ QNAP's 4.2 driver
+
+Compared with QNAP's al_eth v0.2 in the 4.2.8 GPL tree (the version QTS
+reports on the TS-932PX). The link manager, serdes, board-parameter and
+retimer code is otherwise the same; these are the differences that
+matter for the SFP+ ports:
+
+- direct-attach SerDes TX settings: QNAP's kernel (MACH_QNAPTS with
+  ARM_AL2, which the arm64 build must define) uses amplitude 3,
+  post-cursor 4 and no pre-cursor, and the QTS kernel image carries
+  those bytes. New option NET_AL_ETH_QNAP_DA_TX (default y) selects
+  them; N gives the Annapurna Labs defaults.
+- MSI-X: pci_enable_msix_exact() never returns a positive count, so
+  the vendor's 'retry with one vector' branch could not run and any
+  failure went straight to INTx. Retry with one vector on error.
+- SFP EEPROM access: drop the i2c_adapter reference taken on every
+  link-manager poll (the vendor code leaked it).
+- ethtool: the vendor ethtool block uses the removed get_settings API
+  and was compiled out, so the ports reported nothing. Add drvinfo,
+  get_link and get_link_ksettings (speed/duplex from the link manager's
+  state, port DA or FIBRE by the detected SFP mode, phylib when there
+  is a PHY).
+- transmit queue selection: QNAP's build drops the driver's
+  ndo_select_queue (queue = current CPU) and lets the core choose;
+  do the same.
+
+Signed-off-by: Timothy J Fontaine <tjfontaine@atxconsulting.com>
+---
+ arch/arm64/configs/qnap_ts932px.config        |   1 +
+ drivers/net/ethernet/amazon/Kconfig           |  12 ++
+ .../net/ethernet/amazon/al_eth/al_eth_main.c  | 113 ++++++++++++++++--
+ .../ethernet/amazon/al_eth/al_init_eth_lm.c   |  13 ++
+ 4 files changed, 130 insertions(+), 9 deletions(-)
+
+diff --git a/arch/arm64/configs/qnap_ts932px.config b/arch/arm64/configs/qnap_ts932px.config
+index 83dc7b0cd..b79924fa8 100644
+--- a/arch/arm64/configs/qnap_ts932px.config
++++ b/arch/arm64/configs/qnap_ts932px.config
+@@ -229,6 +229,7 @@ CONFIG_PHYLIB=y
+ # 2x 10GbE SFP+ on the SoC (out-of-tree driver, ported).
+ CONFIG_NET_VENDOR_AMAZON=y
+ CONFIG_NET_AL_ETH=y
++CONFIG_NET_AL_ETH_QNAP_DA_TX=y
+ # CONFIG_ENA_ETHERNET is not set
+ # CONFIG_WLAN is not set
+ # CONFIG_WIRELESS is not set
+diff --git a/drivers/net/ethernet/amazon/Kconfig b/drivers/net/ethernet/amazon/Kconfig
+index 28a68ff8e..5a5c78370 100644
+--- a/drivers/net/ethernet/amazon/Kconfig
++++ b/drivers/net/ethernet/amazon/Kconfig
+@@ -39,6 +39,18 @@ config NET_AL_ETH
+ 	  kernel, ported forward; it has not been reviewed for upstream.
+ 
+ 	  To compile this driver as a module, choose M here.
++
++config NET_AL_ETH_QNAP_DA_TX
++	bool "Use QNAP's SerDes TX settings for SFP+ direct-attach cables"
++	depends on NET_AL_ETH
++	default y
++	help
++	  QNAP's kernel (CONFIG_MACH_QNAPTS with ARM_AL2) overrides the
++	  Annapurna Labs defaults for the SerDes transmitter on 10G
++	  direct-attach links: amplitude 3, post-cursor 4, no pre-cursor,
++	  instead of amplitude 1, post-cursor 2, pre-cursor 2. The QTS
++	  kernel image on the TS-932PX carries QNAP's values. Say Y on QNAP
++	  TS-x32X units; say N to use the Annapurna Labs defaults.
+ 	  The module will be called al_eth.
+ 
+ endif #NET_VENDOR_AMAZON
+diff --git a/drivers/net/ethernet/amazon/al_eth/al_eth_main.c b/drivers/net/ethernet/amazon/al_eth/al_eth_main.c
+index ad29e1a78..c0e900d7e 100644
+--- a/drivers/net/ethernet/amazon/al_eth/al_eth_main.c
++++ b/drivers/net/ethernet/amazon/al_eth/al_eth_main.c
+@@ -1175,13 +1175,19 @@ static void al_eth_enable_msix(struct al_eth_adapter *adapter)
+ 		adapter->msix_entries[irq_idx].vector = 0;
+ 	}
+ 
+-	rc = -ENOSPC;
+-	while (msix_vecs >= 1) {
++	/*
++	 * The vendor driver used pci_enable_msix(), which returned a positive
++	 * count when not all vectors were available, and then retried with
++	 * one. pci_enable_msix_exact() only returns 0 or -errno, so fall back
++	 * to a single vector on any error.
++	 */
++	rc = pci_enable_msix_exact(adapter->pdev, adapter->msix_entries, msix_vecs);
++	if (rc < 0 && msix_vecs > 1) {
++		dev_info(&adapter->pdev->dev,
++			 "MSI-X with %d vectors failed (%d), trying one\n",
++			 msix_vecs, rc);
++		msix_vecs = 1;
+ 		rc = pci_enable_msix_exact(adapter->pdev, adapter->msix_entries, msix_vecs);
+-		if (rc <= 0)
+-			break;
+-		if (rc > 0)
+-			msix_vecs = 1; /* if we can't allocate all, then try only 1; */
+ 	}
+ 
+ 	if (rc != 0) {
+@@ -3531,11 +3537,14 @@ static int al_eth_i2c_byte_read(void *context,
+ 		return -EINVAL;
+ 	}
+ 
++	/* i2c_get_adapter() takes a reference; the vendor code never dropped it */
+ 	if (i2c_transfer(i2c_adapter, msgs, 2) != 2) {
++		i2c_put_adapter(i2c_adapter);
+ 		netdev_dbg(adapter->netdev, "Failed to read sfp+ parameters\n");
+ 		return -ETIMEDOUT;
+ 	}
+ 
++	i2c_put_adapter(i2c_adapter);
+ 	return 0;
+ }
+ 
+@@ -3561,10 +3570,12 @@ static int al_eth_i2c_byte_write(void *context,
+ 	}
+ 
+ 	if (i2c_transfer(i2c_adapter, &msg, 1) != 1) {
+-		netdev_dbg(adapter->netdev, "Failed to read sfp+ parameters\n");
++		i2c_put_adapter(i2c_adapter);
++		netdev_dbg(adapter->netdev, "Failed to write sfp+ parameters\n");
+ 		return -ETIMEDOUT;
+ 	}
+ 
++	i2c_put_adapter(i2c_adapter);
+ 	return 0;
+ }
+ 
+@@ -5083,7 +5094,7 @@ al_eth_start_xmit(struct sk_buff *skb, struct net_device *dev)
+ }
+ 
+ /* Return subqueue id on this core (one per core). */
+-static u16 al_eth_select_queue(struct net_device *dev, struct sk_buff *skb,
++static u16 __maybe_unused al_eth_select_queue(struct net_device *dev, struct sk_buff *skb,
+ 			       struct net_device *sb_dev)
+ {
+ 	u16 qid;
+@@ -5196,11 +5207,94 @@ static void al_eth_set_rx_mode(struct net_device *netdev)
+ /** HAVE_NET_DEVICE_OPS is defined above KERNEL_VERSION(2,6,29) */
+ /** CONFIG_ARCH_ALPINE assumes that we are on a kernel above that! */
+ #ifdef HAVE_NET_DEVICE_OPS
++/*
++ * Minimal ethtool support for 7.x. The vendor ethtool block above is kept
++ * under #if 0 (legacy get_settings API); this reports what QTS's ethtool
++ * shows for the SFP+ ports (10000/Full, autoneg off), from the state the
++ * link manager keeps, or defers to phylib when the port has a PHY.
++ */
++static void al_eth_get_drvinfo(struct net_device *netdev,
++			       struct ethtool_drvinfo *info)
++{
++	struct al_eth_adapter *adapter = netdev_priv(netdev);
++
++	strscpy(info->driver, DRV_MODULE_NAME, sizeof(info->driver));
++	strscpy(info->version, DRV_MODULE_VERSION, sizeof(info->version));
++	strscpy(info->bus_info, pci_name(adapter->pdev), sizeof(info->bus_info));
++}
++
++static int al_eth_get_link_ksettings(struct net_device *netdev,
++				     struct ethtool_link_ksettings *cmd)
++{
++	struct al_eth_adapter *adapter = netdev_priv(netdev);
++
++	if (adapter->phydev) {
++		phy_ethtool_ksettings_get(adapter->phydev, cmd);
++		return 0;
++	}
++
++	ethtool_link_ksettings_zero_link_mode(cmd, supported);
++	ethtool_link_ksettings_zero_link_mode(cmd, advertising);
++
++	switch (adapter->mac_mode) {
++	case AL_ETH_MAC_MODE_10GbE_Serial:
++		ethtool_link_ksettings_add_link_mode(cmd, supported,
++						     10000baseT_Full);
++		ethtool_link_ksettings_add_link_mode(cmd, advertising,
++						     10000baseT_Full);
++		break;
++	case AL_ETH_MAC_MODE_KR_LL_25G:
++		ethtool_link_ksettings_add_link_mode(cmd, supported,
++						     25000baseCR_Full);
++		ethtool_link_ksettings_add_link_mode(cmd, advertising,
++						     25000baseCR_Full);
++		break;
++	case AL_ETH_MAC_MODE_SGMII:
++	case AL_ETH_MAC_MODE_RGMII:
++		ethtool_link_ksettings_add_link_mode(cmd, supported,
++						     1000baseT_Full);
++		ethtool_link_ksettings_add_link_mode(cmd, advertising,
++						     1000baseT_Full);
++		break;
++	default:
++		break;
++	}
++
++	cmd->base.port = PORT_OTHER;
++#ifdef CONFIG_ARCH_ALPINE
++	if (adapter->use_lm) {
++		if (adapter->lm_context.mode == AL_ETH_LM_MODE_10G_DA)
++			cmd->base.port = PORT_DA;
++		else if (adapter->lm_context.mode == AL_ETH_LM_MODE_10G_OPTIC)
++			cmd->base.port = PORT_FIBRE;
++	}
++#endif
++
++	if (netif_carrier_ok(netdev)) {
++		cmd->base.speed = adapter->link_config.active_speed;
++		cmd->base.duplex = adapter->link_config.active_duplex ?
++				   DUPLEX_FULL : DUPLEX_HALF;
++	} else {
++		cmd->base.speed = SPEED_UNKNOWN;
++		cmd->base.duplex = DUPLEX_UNKNOWN;
++	}
++	cmd->base.autoneg = adapter->link_config.autoneg ?
++			    AUTONEG_ENABLE : AUTONEG_DISABLE;
++
++	return 0;
++}
++
++static const struct ethtool_ops al_eth_min_ethtool_ops = {
++	.get_drvinfo		= al_eth_get_drvinfo,
++	.get_link		= ethtool_op_get_link,
++	.get_link_ksettings	= al_eth_get_link_ksettings,
++};
++
+ static const struct net_device_ops al_eth_netdev_ops = {
+ 	.ndo_open		= al_eth_open,
+ 	.ndo_stop		= al_eth_close,
+ 	.ndo_start_xmit		= al_eth_start_xmit,
+-	.ndo_select_queue	= al_eth_select_queue,
++	/* QNAP drops ndo_select_queue (CONFIG_MACH_QNAPTS); the core picks the queue */
+ 	.ndo_get_stats64	= al_eth_get_stats64,
+ 	.ndo_do_ioctl		= al_eth_ioctl,
+ 	.ndo_tx_timeout		= al_eth_tx_timeout,
+@@ -5469,6 +5563,7 @@ al_eth_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
+ #if 0
+ 	netdev->ethtool_ops = &al_eth_ethtool_ops;
+ #endif
++	netdev->ethtool_ops = &al_eth_min_ethtool_ops;
+ 
+ 	if (!is_valid_ether_addr(adapter->mac_addr)) {
+ 		eth_hw_addr_random(netdev);
+diff --git a/drivers/net/ethernet/amazon/al_eth/al_init_eth_lm.c b/drivers/net/ethernet/amazon/al_eth/al_init_eth_lm.c
+index f0485b8f5..da6a870e1 100644
+--- a/drivers/net/ethernet/amazon/al_eth/al_init_eth_lm.c
++++ b/drivers/net/ethernet/amazon/al_eth/al_init_eth_lm.c
+@@ -657,6 +657,18 @@ static int al_eth_module_detect(struct al_eth_lm_context	*lm_context,
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_NET_AL_ETH_QNAP_DA_TX
++/* QNAP's values (vendor CONFIG_MACH_QNAPTS && ARM_AL2), as QTS ships them */
++static struct al_serdes_adv_tx_params da_tx_params = {
++	.override		= AL_TRUE,
++	.amp			= 0x3,
++	.total_driver_units	= 0x13,
++	.c_plus_1		= 0x4,
++	.c_plus_2		= 0,
++	.c_minus_1		= 0,
++	.slew_rate		= 0,
++};
++#else
+ static struct al_serdes_adv_tx_params da_tx_params = {
+ 	.override		= AL_TRUE,
+ 	.amp			= 0x1,
+@@ -666,6 +678,7 @@ static struct al_serdes_adv_tx_params da_tx_params = {
+ 	.c_minus_1		= 0x2,
+ 	.slew_rate		= 0,
+ };
++#endif
+ 
+ 
+ static struct al_serdes_adv_rx_params da_rx_params = {
+-- 
+2.47.3
+

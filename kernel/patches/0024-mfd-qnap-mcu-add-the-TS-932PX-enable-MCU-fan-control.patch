@@ -1,0 +1,155 @@
+From 4f4376f88e83c59a2454a6f3472b18a42b8c9956 Mon Sep 17 00:00:00 2001
+From: House Agent <house-agent@localhost>
+Date: Tue, 8 Dec 2026 11:15:43 -0800
+Subject: [PATCH] mfd: qnap-mcu: add the TS-932PX; enable MCU fan control on it
+
+The TS-932PX (Alpine v2) has the same MCU protocol as the TS-x33: QTS
+4.2.8's model.conf says MCU_SPEC=SPEC4 on /dev/ttyS1, its HAL opens the
+port at 115200 8N1 raw and sends the same command table (@FA, @FZ0,
+@FW0<pwm>, @T3, %V ...) with an XOR checksum. Checked on the box from
+7.3 by hand: firmware 4A00; @FW0 128/255/51 acked and read back by @FZ0,
+fan at 660/1170/1860 RPM; @T3 matches QTS's system temperature.
+
+- qnap-mcu: a ts932px variant (PWM 51-255 from model.conf; the bay LEDs
+  are on I2C here, so no MCU drive LEDs);
+- binding: add qnap,ts932px-mcu;
+- DT: the MCU under uart1, no cooling-levels (userspace policy);
+- config: MFD core and hwmon only, serdev tty port; and bring the
+  fragment in line with what has run since attempt 2: SATA AHCI as
+  modules, BASIC_MODVERSIONS, DEVMEM with STRICT_DEVMEM.
+---
+ .../bindings/mfd/qnap,ts433-mcu.yaml          |  1 +
+ arch/arm64/boot/dts/amazon/qnap-ts932px.dts   | 11 +++++++++-
+ arch/arm64/configs/qnap_ts932px.config        | 22 +++++++++++++++++--
+ drivers/mfd/qnap-mcu.c                        | 15 +++++++++++++
+ 4 files changed, 46 insertions(+), 3 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/mfd/qnap,ts433-mcu.yaml b/Documentation/devicetree/bindings/mfd/qnap,ts433-mcu.yaml
+index 12e738b12..ca21bc6a7 100644
+--- a/Documentation/devicetree/bindings/mfd/qnap,ts433-mcu.yaml
++++ b/Documentation/devicetree/bindings/mfd/qnap,ts433-mcu.yaml
+@@ -19,6 +19,7 @@ properties:
+       - qnap,ts133-mcu
+       - qnap,ts233-mcu
+       - qnap,ts433-mcu
++      - qnap,ts932px-mcu
+ 
+   nvmem-layout:
+     $ref: /schemas/nvmem/layouts/nvmem-layout.yaml
+diff --git a/arch/arm64/boot/dts/amazon/qnap-ts932px.dts b/arch/arm64/boot/dts/amazon/qnap-ts932px.dts
+index f00adfed8..da7f693ff 100644
+--- a/arch/arm64/boot/dts/amazon/qnap-ts932px.dts
++++ b/arch/arm64/boot/dts/amazon/qnap-ts932px.dts
+@@ -467,7 +467,16 @@ &uart0 {
+ 	status = "okay";
+ };
+ 
+-/* Connected to the QNAP MCU (fan, LEDs, buttons, beeper). 115200 8N1. */
++/*
++ * Connected to the QNAP MCU (fan, LEDs, buttons, beeper). 115200 8N1.
++ * One system fan (fan 0, PWM 51-255; measured from 7.3: 660 RPM at 51,
++ * 1860 RPM at 255). No cooling-levels: a userspace policy that also
++ * weighs the drive temperatures sets pwm1; the driver starts it at 255.
++ */
+ &uart1 {
+ 	status = "okay";
++
++	mcu {
++		compatible = "qnap,ts932px-mcu";
++	};
+ };
+diff --git a/arch/arm64/configs/qnap_ts932px.config b/arch/arm64/configs/qnap_ts932px.config
+index abda841c8..402f95351 100644
+--- a/arch/arm64/configs/qnap_ts932px.config
++++ b/arch/arm64/configs/qnap_ts932px.config
+@@ -116,6 +116,9 @@ CONFIG_CRYPTO_GHASH_ARM64_CE=y
+ CONFIG_MODULES=y
+ CONFIG_MODULE_UNLOAD=y
+ CONFIG_MODVERSIONS=y
++# Without this (allnoconfig turns it off) modules carry no __versions table and every insmod
++# fails silently with ENOEXEC (found 2026-12-08: the SATA modules never loaded on the NAS).
++CONFIG_BASIC_MODVERSIONS=y
+ CONFIG_MODULE_COMPRESS=y
+ CONFIG_MODULE_COMPRESS_XZ=y
+ CONFIG_MODULE_DECOMPRESS=y
+@@ -147,9 +150,11 @@ CONFIG_SATA_HOST=y
+ # CONFIG_SATA_PMP is not set
+ # CONFIG_ATA_SFF is not set
+ # SoC AHCI controllers (bays 1-4 and the SSD bays): per-port MSI-X.
+-CONFIG_AHCI_ALPINE=y
++# Modules, loaded by init in the background: built in, libata's async probe blocks init
++# (attempt 1). This is what has run since attempt 2 (work dir /var/tmp/qnap-a2).
++CONFIG_AHCI_ALPINE=m
+ # ASMedia AHCI behind the PCIe switch (bay 5): generic ahci.
+-CONFIG_SATA_AHCI=y
++CONFIG_SATA_AHCI=m
+ CONFIG_SCSI=y
+ CONFIG_BLK_DEV_SD=y
+ CONFIG_CHR_DEV_SG=y
+@@ -248,6 +253,7 @@ CONFIG_SERIAL_8250_RUNTIME_UARTS=4
+ CONFIG_SERIAL_8250_DW=y
+ CONFIG_SERIAL_OF_PLATFORM=y
+ CONFIG_SERIAL_DEV_BUS=y
++CONFIG_SERIAL_DEV_CTRL_TTYPORT=y
+ CONFIG_UNIX98_PTYS=y
+ # CONFIG_LEGACY_PTYS is not set
+ CONFIG_HW_RANDOM=y
+@@ -294,6 +300,14 @@ CONFIG_THERMAL_OF=y
+ CONFIG_THERMAL_HWMON=y
+ CONFIG_THERMAL_DEFAULT_GOV_STEP_WISE=y
+ CONFIG_AL_THERMAL=y
++# QNAP MCU on uart1 (patch 0024): core + hwmon only (pwm1, fan1_input, temp1_input).
++# The LED, input and EEPROM children stay unbuilt: they send @R/@C commands at probe and
++# poll @CV, and we have not checked those against this MCU (@C0 is power-off).
++CONFIG_MFD_QNAP_MCU=y
++CONFIG_SENSORS_QNAP_MCU_HWMON=y
++# CONFIG_LEDS_QNAP_MCU is not set
++# CONFIG_INPUT_QNAP_MCU is not set
++# CONFIG_NVMEM_QNAP_MCU_EEPROM is not set
+ 
+ ## --- NAND (QTS boot slots live here): module, never auto-probed at boot ---
+ CONFIG_MTD=y
+@@ -417,3 +431,7 @@ CONFIG_SOFTLOCKUP_DETECTOR=y
+ CONFIG_DETECT_HUNG_TASK=y
+ CONFIG_CONSOLE_LOGLEVEL_DEFAULT=7
+ CONFIG_DYNAMIC_DEBUG=y
++# /dev/mem for reading HAL-documented registers by hand (RAM reads stay blocked). Was set by
++# hand in the attempt-2+ build; never sweep undocumented PBS registers (wedged 7.3).
++CONFIG_DEVMEM=y
++CONFIG_STRICT_DEVMEM=y
+diff --git a/drivers/mfd/qnap-mcu.c b/drivers/mfd/qnap-mcu.c
+index 93a3dd934..37484cd4f 100644
+--- a/drivers/mfd/qnap-mcu.c
++++ b/drivers/mfd/qnap-mcu.c
+@@ -341,6 +341,20 @@ static const struct qnap_mcu_variant qnap_ts433_mcu = {
+ 	.usb_led = true,
+ };
+ 
++/*
++ * TS-932PX (Annapurna Labs Alpine v2): QTS 4.2.8 lists MCU_SPEC=SPEC4 on
++ * /dev/ttyS1 and drives it with the same command table and 115200 8N1 line
++ * settings as the TS-x33. MIN_PWM/MAX_PWM come from its model.conf. The bay
++ * LEDs sit on an I2C expander, not the MCU, so no drive LEDs here.
++ */
++static const struct qnap_mcu_variant qnap_ts932px_mcu = {
++	.baud_rate = 115200,
++	.num_drives = 0,
++	.fan_pwm_min = 51,  /* Specified in original model.conf */
++	.fan_pwm_max = 255,
++	.usb_led = true,
++};
++
+ static struct mfd_cell qnap_mcu_cells[] = {
+ 	{ .name = "qnap-mcu-eeprom", },
+ 	{ .name = "qnap-mcu-input", },
+@@ -409,6 +423,7 @@ static const struct of_device_id qnap_mcu_dt_ids[] = {
+ 	{ .compatible = "qnap,ts133-mcu", .data = &qnap_ts133_mcu },
+ 	{ .compatible = "qnap,ts233-mcu", .data = &qnap_ts233_mcu },
+ 	{ .compatible = "qnap,ts433-mcu", .data = &qnap_ts433_mcu },
++	{ .compatible = "qnap,ts932px-mcu", .data = &qnap_ts932px_mcu },
+ 	{ /* sentinel */ }
+ };
+ MODULE_DEVICE_TABLE(of, qnap_mcu_dt_ids);
+-- 
+2.47.3
+

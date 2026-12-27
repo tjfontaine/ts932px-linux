@@ -1,0 +1,48 @@
+#!/bin/sh
+# ts-update <image.erofs> <sha256> [tries]: write a new system image to the inactive slot and put it
+# on trial (default 2 tries, so one boot lost to a NIC flake doesn't reject a good update; decided
+# 2026-12-08). The initramfs boots it until its health check marks it good, at most that many times;
+# the boot after the last try falls back to the last good slot.
+#  - Never writes the slot that is marked good, nor the one running now.
+#  - Checks the image's SHA-256 and erofs magic before writing, and reads it back after.
+#  - Copies the image's /boot (kernel, dtb, initramfs, cmdline: the set built with it) to
+#    ts-boot:/<slot>/, where the QTS hook (next step) will load them from.
+set -eu
+LOG=/run/boot.log; TS_WHO=ts-update
+. /usr/lib/ts932px/ts-lib.sh
+die() { echo "ts-update: $*" >&2; exit 1; }
+IMG=${1:?image}; SUM=${2:?sha256}; TRIES=${3:-2}
+[ "$(sha256sum "$IMG" | cut -d' ' -f1)" = "$SUM" ] || die "SHA-256 of $IMG does not match"
+[ "$(dd if="$IMG" bs=1 skip=1024 count=4 2>/dev/null | od -An -tx4 | tr -d ' ')" = e0f5e1e2 ] || die "$IMG is not an erofs image"
+CUR=$(cat /run/ts-slot 2>/dev/null) || die "not running from a slot"
+# The record must be readable: an empty GOOD from a failed read would let the guard below pass
+# vacuously (review finding 1).
+REC=$(ts-boot-record show) || die "cannot read the slot record"
+echo "$REC" | grep -q '^SEQ=' || die "slot record unreadable: $REC"
+GOOD=$(echo "$REC" | sed -n 's/^GOOD=//p')
+T=a; [ "$CUR" = a ] && T=b
+[ "$T" != "$GOOD" ] || die "slot $T is the good slot; boot the good slot first (running $CUR, good $GOOD)"
+DEV=$(partbyname ts-sys-$T) || die "no ts-sys-$T partition"
+size=$(stat -c %s "$IMG"); psize=$(( $(cat /sys/class/block/${DEV#/dev/}/size) * 512 ))
+[ "$size" -le "$psize" ] || die "image ($size bytes) larger than $DEV ($psize)"
+M=/run/ts/upd; B=/run/ts/updboot
+cleanup() { umount $B 2>/dev/null || true; umount $M 2>/dev/null || true; }
+# under set -e a failing command in the trap (umount of what is already unmounted) ends the script
+# with status 1, even after success: hence the || true, and rc is kept
+trap 'rc=$?; cleanup; exit $rc' EXIT
+# A trial pending on the target slot is withdrawn first: a reset mid-write must not boot a
+# half-written slot and burn its tries (review finding 3).
+ts-boot-record clear-trial $T || die "cannot withdraw a pending trial of slot $T"
+echo "writing $IMG ($size bytes) to slot $T ($DEV); running $CUR, good ${GOOD:-none}"
+dd if="$IMG" of="$DEV" bs=1M conv=fsync 2>/dev/null
+echo 3 > /proc/sys/vm/drop_caches
+[ "$(head -c "$size" "$DEV" | sha256sum | cut -d' ' -f1)" = "$SUM" ] || die "read-back of $DEV does not match (slot $T not put on trial)"
+mkdir -p $M
+mount -t erofs -o ro "$DEV" $M
+VER=$(cat $M/usr/lib/ts932px/VERSION)
+BD=$(partbyname ts-boot); mkdir -p $B; mount -t ext4 "$BD" $B
+rm -rf $B/$T.new; mkdir -p $B/$T.new; cp -a $M/boot/. $B/$T.new/; rm -rf $B/$T; mv $B/$T.new $B/$T; sync
+umount $B; umount $M
+ts-boot-record set-trial $T "$TRIES" "$VER" || die "could not put slot $T on trial"
+say "slot $T: image $VER written and put on trial ($TRIES tries); the next boot tries it"
+ts-boot-record show

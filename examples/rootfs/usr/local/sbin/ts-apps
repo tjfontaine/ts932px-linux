@@ -1,0 +1,222 @@
+#!/bin/sh
+# ts-apps: the generic app runner of the TS-932PX image. It knows no app by name: apps live in a
+# registry on the pool, outside the image, with their own life cycle (TJ, 2026-12-12: "the NAS image
+# itself should be immutable, but the extra apps that we add on top should be distinct and have their
+# own life cycle"). Apps are deployed, updated, rolled back and disabled from the build host with
+# tools/ts-app; nothing here changes for that.
+#
+# Registry: $TS_APPS_REG (default /tank/apps = <pool>/private/apps, encrypted, from datasets.conf).
+#   <app>/enabled            present = start at boot (ts-app enable/disable)
+#   <app>/current            symlink -> releases/<rel> (ts-app deploy/rollback switch it)
+#   <app>/previous           symlink -> the release before (rollback target)
+#   <app>/releases/<rel>/    the app's manifest dir from git (services/qnap-linux/nas/apps/<app>/):
+#       compose.yaml         required; images pinned by digest
+#       app.conf             optional, sh variables:
+#                              APP_MODULES="fuse"          kernel modules to load first
+#                              APP_SHARED_MOUNTS="/run/x"  host dirs made shared mounts (for rshared binds)
+#                              APP_HEALTH_URL='http://${NAS_LAN_IP}:8000/ping'  checked by metrics/check
+#                              APP_LOCAL_VARS="NAS_LAN_IP" must be set in local.env
+#                              APP_NIGHTLY=1               hooks/nightly is expected to succeed daily
+#       datasets.conf        the app's datasets (ts-zfs-layout format; created by ts-app deploy)
+#       hooks/pre-up, hooks/post-up, hooks/pre-down, hooks/nightly   optional, run on the host as root
+#   <app>/secrets.env        0600, generated on the NAS by ts-app deploy (escrowed to 1Password)
+#   <app>/local.env          0600, host specifics (addresses), never in git
+#   <app>/state/             the app's own small host files (e.g. hook stamps)
+# Compose runs as: docker compose -p <app> --project-directory <release> -f compose.yaml
+#   --env-file local.env --env-file secrets.env, with APP_DIR, APP_RELEASE, APP_NAME exported.
+#
+#   ts-apps run              supervised by ts-services: once Docker answers and the registry is
+#                            mounted, start every enabled app whose datasets are mounted; retry
+#                            failed ones every 5 min. Never stops anything.
+#   ts-apps start <app>      (re)start one app on its current release (compose up -d)
+#   ts-apps stop <app>       compose down (containers only; datasets and registry are kept)
+#   ts-apps check <app>      exit 0 when every container runs, none unhealthy, health URL answers
+#   ts-apps status           one line per app (also in ts-status as nas.apps)
+#   ts-apps metrics          textfile metrics (crond, every minute): /run/ts-metrics/apps.prom
+#   ts-apps nightly          run each enabled app's hooks/nightly (crond, in the quiet window)
+#   ts-apps compose <app> <release|current> <compose args...>
+#                            docker compose with the app's project, env files and APP_* variables,
+#                            on any release in the registry (ts-app uses it to pull/build a new
+#                            release before switching to it)
+#   ts-apps hook <app> <release|current> <name>   run one hook of a release (e.g. pre-up)
+# Logs: every action goes to the kernel log (nas_log), so syslog carries it to Loki (job="nas").
+set -u
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+TS_WHO=ts-apps
+. /usr/lib/ts932px/nas-lib.sh
+REG=${TS_APPS_REG:-/tank/apps}
+RUN=/run/ts-apps
+mkdir -p $RUN/state
+
+reg_ok() { mountpoint -q "$REG" && [ -w "$REG" ]; }
+docker_ok() { timeout 10 docker version -f '{{.Server.Version}}' >/dev/null 2>&1; }
+apps() { for d in "$REG"/*/; do [ -d "$d" ] && [ -e "$d/current" ] && basename "$d"; done 2>/dev/null; }
+rel_of() { readlink "$REG/$1/current" 2>/dev/null | sed 's|.*/||'; }
+reldir() { r=$(readlink -f "$REG/$1/current" 2>/dev/null) && [ -f "$r/compose.yaml" ] && echo "$r"; }
+
+# load_conf <app>: app.conf of the current release, with local.env for ${...} in the values
+load_conf() {
+  APP_MODULES=; APP_SHARED_MOUNTS=; APP_HEALTH_URL=; APP_LOCAL_VARS=; APP_NIGHTLY=0
+  [ -f "$1/app.conf" ] && . "$1/app.conf"
+}
+local_env() { [ -f "$REG/$1/local.env" ] && { set -a; . "$REG/$1/local.env"; set +a; }; }
+
+# datasets_ready <reldir>: every mountable dataset in the app's datasets.conf is mounted (keys loaded)
+datasets_ready() {
+  [ -f "$1/datasets.conf" ] || return 0
+  pool=$(head -1 "$NAS_EXPECTED" 2>/dev/null); pool=${pool:-tank}
+  sed -e 's/#.*//' -e "s/{pool}/$pool/g" "$1/datasets.conf" | while read -r ds props; do
+    [ -n "$ds" ] || continue
+    case " $props " in *" canmount=off "*) continue ;; esac
+    [ "$(zfs get -H -o value mounted "$ds" 2>/dev/null)" = yes ] || { echo "$ds"; exit 1; }
+  done
+}
+
+compose() {   # compose <app> <reldir> args...
+  a=$1; d=$2; shift 2
+  set -- -p "$a" --project-directory "$d" -f "$d/compose.yaml" "$@"
+  [ -f "$REG/$a/local.env" ] && set -- --env-file "$REG/$a/local.env" "$@"
+  [ -f "$REG/$a/secrets.env" ] && set -- --env-file "$REG/$a/secrets.env" "$@"
+  APP_DIR="$REG/$a" APP_RELEASE=$(basename "$d") APP_NAME=$a docker compose "$@"
+}
+hook() {      # hook <app> <reldir> <name>
+  [ -x "$2/hooks/$3" ] || return 0
+  ( local_env "$1"; APP_DIR="$REG/$1" APP_RELEASE=$(basename "$2") APP_NAME=$1 REL_DIR=$2 \
+    "$2/hooks/$3" ) >> /var/log/ts-apps.log 2>&1
+}
+
+cmd_start() {
+  a=$1; d=$(reldir "$a") || { nas_log "$a: no current release in $REG/$a"; return 1; }
+  load_conf "$d"
+  if nd=$(datasets_ready "$d"); then :; else nas_log "$a: dataset not mounted: $nd"; return 1; fi
+  ( local_env "$a"; for v in $APP_LOCAL_VARS; do eval "[ -n \"\${$v:-}\" ]" || { nas_log "$a: $v missing in local.env"; exit 1; }; done ) || return 1
+  for m in $APP_MODULES; do modprobe "$m" || { nas_log "$a: modprobe $m failed"; return 1; }; done
+  for p in $APP_SHARED_MOUNTS; do
+    mkdir -p "$p"
+    grep -q " $p .*shared:" /proc/self/mountinfo || { mountpoint -q "$p" || mount --bind "$p" "$p"; mount --make-shared "$p"; } ||
+      { nas_log "$a: cannot make $p a shared mount"; return 1; }
+  done
+  hook "$a" "$d" pre-up || { nas_log "$a: hooks/pre-up failed"; return 1; }
+  echo "== $(date -u +%FT%TZ) $a up $(basename "$d")" >> /var/log/ts-apps.log
+  if compose "$a" "$d" up -d --remove-orphans >> /var/log/ts-apps.log 2>&1; then
+    hook "$a" "$d" post-up || nas_log "$a: hooks/post-up failed (containers are up)"
+    echo "$(basename "$d") $(date -u +%s)" > $RUN/state/$a.started; rm -f $RUN/state/$a.failed
+    nas_log "$a: started release $(basename "$d")"
+  else
+    date -u +%s > $RUN/state/$a.failed
+    nas_log "$a: compose up failed for $(basename "$d") (see /var/log/ts-apps.log)"; return 1
+  fi
+}
+cmd_stop() {
+  a=$1; d=$(reldir "$a") || { nas_log "$a: no current release"; return 1; }
+  hook "$a" "$d" pre-down || nas_log "$a: hooks/pre-down failed (stopping anyway)"
+  echo "== $(date -u +%FT%TZ) $a down $(basename "$d")" >> /var/log/ts-apps.log
+  compose "$a" "$d" down --remove-orphans >> /var/log/ts-apps.log 2>&1 && rm -f $RUN/state/$a.started &&
+    nas_log "$a: stopped (data kept)"
+}
+
+# containers <app>: "<service> <state> <health>" per container of the compose project
+containers() {
+  docker ps -a --filter "label=com.docker.compose.project=$1" \
+    --format '{{.Label "com.docker.compose.service"}} {{.State}} {{.Status}}' 2>/dev/null |
+  awk '{h="none"; if ($0 ~ /\(healthy\)/) h="healthy"; else if ($0 ~ /\(unhealthy\)/) h="unhealthy"; else if ($0 ~ /health: starting/) h="starting"; print $1, $2, h}'
+}
+http_ok() {   # http_ok <app>: 1/0, or "" when the app declares no health URL
+  d=$(reldir "$1") || { echo 0; return; }
+  ( load_conf "$d"; [ -n "$APP_HEALTH_URL" ] || exit 2; local_env "$1"; eval "u=\"$APP_HEALTH_URL\""
+    wget -q -T 5 -O /dev/null "$u" ); case $? in 0) echo 1 ;; 2) echo "" ;; *) echo 0 ;; esac
+}
+cmd_check() {
+  c=$(containers "$1"); [ -n "$c" ] || { echo "$1: no containers"; return 1; }
+  bad=$(echo "$c" | awk '$2!="running" || $3=="unhealthy" || $3=="starting"')
+  [ -z "$bad" ] || { echo "$1: not ready: $(echo "$bad" | tr '\n' ';')"; return 1; }
+  h=$(http_ok "$1"); [ "$h" != 0 ] || { echo "$1: health URL does not answer"; return 1; }
+  echo "$1: ok ($(echo "$c" | wc -l) containers${h:+, health URL ok})"
+}
+
+cmd_status() {
+  reg_ok || { echo "registry $REG not mounted"; return 0; }
+  n=0
+  for a in $(apps); do
+    n=1; e=disabled; [ -e "$REG/$a/enabled" ] && e=enabled
+    c=$(containers "$a"); t=$(echo "$c" | grep -c .); r=$(echo "$c" | grep -c ' running ')
+    u=$(echo "$c" | grep -c ' unhealthy$')
+    echo "$a $e rel=$(rel_of "$a") running=$r/$t$( [ "$u" -gt 0 ] && echo " unhealthy=$u")$( [ -e $RUN/state/$a.failed ] && echo ' start-failed')"
+  done
+  [ $n = 1 ] || echo "no apps in $REG"
+}
+
+cmd_metrics() {
+  now=$(date -u +%s)
+  { echo "# HELP ts932px_app_up 1 when every container of an enabled app runs, none is unhealthy and its health URL answers."
+    echo "# TYPE ts932px_app_up gauge"
+    if reg_ok; then
+      echo "ts932px_apps_registry_mounted 1"
+      for a in $(apps); do
+        e=0; [ -e "$REG/$a/enabled" ] && e=1
+        echo "ts932px_app_enabled{app=\"$a\"} $e"
+        echo "ts932px_app_release_info{app=\"$a\",release=\"$(rel_of "$a")\"} 1"
+        c=$(containers "$a")
+        echo "ts932px_app_containers{app=\"$a\"} $(echo "$c" | grep -c .)"
+        echo "ts932px_app_containers_running{app=\"$a\"} $(echo "$c" | grep -c ' running ')"
+        echo "ts932px_app_containers_unhealthy{app=\"$a\"} $(echo "$c" | grep -c ' unhealthy$')"
+        h=$(http_ok "$a"); [ -n "$h" ] && echo "ts932px_app_health_url_ok{app=\"$a\"} $h"
+        up=0; [ $e = 1 ] && cmd_check "$a" >/dev/null 2>&1 && up=1
+        echo "ts932px_app_up{app=\"$a\"} $up"
+        d=$(reldir "$a") && ( load_conf "$d"; [ "$APP_NIGHTLY" = 1 ] ) && {
+          echo "ts932px_app_nightly_expected{app=\"$a\"} $e"
+          s=$(cat "$REG/$a/state/nightly.ok" 2>/dev/null); echo "ts932px_app_nightly_last_success_timestamp_seconds{app=\"$a\"} ${s:-0}"; }
+      done
+    else
+      echo "ts932px_apps_registry_mounted 0"
+    fi
+    echo "ts932px_apps_metrics_timestamp_seconds $now"; } | nas_prom apps.prom
+}
+
+cmd_nightly() {
+  reg_ok || { nas_log "nightly: registry not mounted"; return 1; }
+  rc=0
+  for a in $(apps); do
+    [ -e "$REG/$a/enabled" ] || continue
+    d=$(reldir "$a") || continue
+    [ -x "$d/hooks/nightly" ] || continue
+    if hook "$a" "$d" nightly; then mkdir -p "$REG/$a/state"; date -u +%s > "$REG/$a/state/nightly.ok"; nas_log "$a: nightly hook ok"
+    else nas_log "$a: nightly hook FAILED (see /var/log/ts-apps.log)"; rc=1; fi
+  done
+  return $rc
+}
+
+cmd_run() {
+  nas_log "runner: waiting for Docker and the registry $REG"
+  while ! { docker_ok && reg_ok; }; do sleep 15; done
+  nas_log "runner: Docker answers and $REG is mounted; enabled apps: $(for a in $(apps); do [ -e "$REG/$a/enabled" ] && printf '%s ' "$a"; done)"
+  while :; do
+    for a in $(apps); do
+      [ -e "$REG/$a/enabled" ] || continue
+      if [ -e $RUN/state/$a.started ]; then continue; fi
+      f=$(cat $RUN/state/$a.failed 2>/dev/null || echo 0)
+      [ $(( $(date -u +%s) - f )) -ge 300 ] || continue
+      cmd_start "$a" || date -u +%s > $RUN/state/$a.failed
+    done
+    sleep 30
+  done
+}
+
+case ${1:-} in
+  run) cmd_run ;;
+  start|stop|check) [ -n "${2:-}" ] || { echo "usage: ts-apps $1 <app>" >&2; exit 2; }
+    reg_ok || { echo "registry $REG not mounted" >&2; exit 1; }
+    [ -d "$REG/$2" ] || { echo "no app $2 in $REG" >&2; exit 1; }
+    exec 9>$RUN/lock.$2; flock 9; cmd_$1 "$2" ;;
+  compose|hook) [ $# -ge 4 ] || { echo "usage: ts-apps $1 <app> <release|current> ..." >&2; exit 2; }
+    reg_ok || { echo "registry $REG not mounted" >&2; exit 1; }
+    c=$1; a=$2; r=$3; shift 3
+    if [ "$r" = current ]; then d=$(reldir "$a") || { echo "no current release of $a" >&2; exit 1; }
+    else d=$REG/$a/releases/$r; case $r in */*|.*) echo "bad release $r" >&2; exit 2 ;; esac
+         [ -f "$d/compose.yaml" ] || { echo "no release $r of $a" >&2; exit 1; }; fi
+    if [ $c = compose ]; then compose "$a" "$d" "$@"; else hook "$a" "$d" "$1"; fi ;;
+  status) cmd_status ;;
+  metrics) cmd_metrics ;;
+  nightly) cmd_nightly ;;
+  *) sed -n '2,/^set -u/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 2 ;;
+esac

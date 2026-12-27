@@ -1,0 +1,14 @@
+#!/bin/sh
+# ts-boot-record <ts-slot command> [args...]: run ts-slot on the slot record (/slot.env on the
+# ts-boot partition), mounting the partition for the call. Example: ts-boot-record show
+set -u
+LOG=/run/boot.log; TS_WHO=ts-boot-record
+. /usr/lib/ts932px/ts-lib.sh
+D=$(partbyname ts-boot) || { echo "no unique ts-boot partition" >&2; exit 1; }
+M=/run/ts/bootrec; mkdir -p $M
+exec 8>/run/ts-boot-record.lock; flock 8
+mountpoint -q $M || mount -t ext4 -o rw "$D" $M || { echo "cannot mount $D" >&2; exit 1; }
+cmd=$1; shift
+ts-slot "$cmd" $M/slot.env "$@"; rc=$?
+sync; umount $M
+exit $rc

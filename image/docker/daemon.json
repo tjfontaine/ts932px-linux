@@ -1,0 +1,16 @@
+{
+  "data-root": "/var/lib/docker",
+  "containerd": "/run/containerd/containerd.sock",
+  "exec-opts": ["native.cgroupdriver=cgroupfs"],
+  "init-path": "/usr/bin/tini-static",
+  "live-restore": true,
+  "log-driver": "local",
+  "log-opts": { "max-size": "10m", "max-file": "3" },
+  "userland-proxy": false,
+  "iptables": true,
+  "ip6tables": false,
+  "default-address-pools": [ { "base": "172.30.0.0/16", "size": 24 } ],
+  "metrics-addr": "127.0.0.1:9323",
+  "max-concurrent-downloads": 2,
+  "max-concurrent-uploads": 2
+}

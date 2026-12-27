@@ -1,0 +1,82 @@
+From 1aa367a03cd211f21f6e9650cc6195b8fdb5ec2b Mon Sep 17 00:00:00 2001
+From: Timothy J Fontaine <tjfontaine@atxconsulting.com>
+Date: Mon, 7 Dec 2026 21:34:05 -0800
+Subject: [PATCH 15/20] arm64: dts/config: qnap-ts932px: PCIe port layout from
+ QTS lspci; xhci-pci built in
+
+lspci on QTS settles the layout: external port 0 carries only the bay-5
+ASMedia AHCI (1b21:0625); external port 1 carries the ASMedia ASM1806
+switch with both RTL8125 and the Etron EJ188 xHCI (1b6f:7052). Fix the
+comments, and build xhci-pci (Etron quirks are unconditional there),
+usb-storage and uas into the kernel.
+
+Signed-off-by: Timothy J Fontaine <tjfontaine@atxconsulting.com>
+---
+ arch/arm64/boot/dts/amazon/qnap-ts932px.dts | 19 +++++++++++--------
+ arch/arm64/configs/qnap_ts932px.config      |  9 ++++++---
+ 2 files changed, 17 insertions(+), 11 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/amazon/qnap-ts932px.dts b/arch/arm64/boot/dts/amazon/qnap-ts932px.dts
+index eb7170786..4d331b2cb 100644
+--- a/arch/arm64/boot/dts/amazon/qnap-ts932px.dts
++++ b/arch/arm64/boot/dts/amazon/qnap-ts932px.dts
+@@ -9,9 +9,11 @@
+  * value comes from there and "UNKNOWN" where it still does not settle it.
+  *
+  * Board specifics:
+- *  - 2x 2.5GbE RTL8125 and an ASMedia AHCI controller (bay 5) behind an
+- *    ASMedia PCIe switch on one of the two enabled external PCIe ports
+- *    (driven by mainline r8169 and ahci);
++ *  - external PCIe port 0: an ASMedia ASM1062-family AHCI controller
++ *    (1b21:0625, bay 5) on its own (mainline ahci);
++ *  - external PCIe port 1: an ASMedia ASM1806 PCIe switch with two
++ *    RTL8125 2.5GbE (mainline r8169) and an Etron EJ188 xHCI (1b6f:7052,
++ *    mainline xhci-pci);
+  *  - 2x 10GbE SFP+ are the SoC's own al_eth functions on the internal
+  *    PCIe bus (no DT node needed; board parameters come from U-Boot's
+  *    scratch registers);
+@@ -167,11 +169,12 @@ i2c-mux@70 {
+ };
+ 
+ /*
+- * Vendor DT: external PCIe ports 0 and 1 are enabled, 2 and 3 disabled. The
+- * ASMedia PCIe switch (two RTL8125 2.5GbE, the bay-5 ASMedia AHCI, perhaps a
+- * USB controller) is on one of the two; the DT does not say which, so both
+- * are enabled here. UNKNOWN: which port; lspci -tv on QTS settles it
+- * (vendor domains: port 0 = 0001, port 1 = 0002).
++ * Vendor DT: external PCIe ports 0 and 1 are enabled, 2 and 3 disabled.
++ * lspci on QTS (domain 0001 = port 0, 0002 = port 1): port 0 has only the
++ * bay-5 ASMedia AHCI (1b21:0625) behind its root bridge; port 1 has the
++ * ASMedia ASM1806 switch (1b21:1806) with both RTL8125 2.5GbE (10ec:8125)
++ * and the Etron xHCI (1b6f:7052) below it. Both ports are needed.
++ * Linux numbers the domains in probe order, not as QTS does.
+  *
+  * The vendor DT marks every PCIe host dma-coherent, but it also has an
+  * "al-ccu" node with io_coherency = <1> that QNAP's kernel uses to turn I/O
+diff --git a/arch/arm64/configs/qnap_ts932px.config b/arch/arm64/configs/qnap_ts932px.config
+index 06df2b35f..83dc7b0cd 100644
+--- a/arch/arm64/configs/qnap_ts932px.config
++++ b/arch/arm64/configs/qnap_ts932px.config
+@@ -282,13 +282,16 @@ CONFIG_MTD_BLOCK_RO=m
+ CONFIG_MTD_UBI=m
+ CONFIG_UBIFS_FS=m
+ 
+-## --- USB (front USB ports, if any controller shows up on PCIe) ---
++## --- USB: Etron EJ188 xHCI on external PCIe port 1 ---
+ CONFIG_USB_SUPPORT=y
+ CONFIG_USB=y
+ CONFIG_USB_PCI=y
+ CONFIG_USB_XHCI_HCD=y
+-CONFIG_USB_STORAGE=m
+-CONFIG_USB_UAS=m
++# Etron EJ188 (1b6f:7052) behind the port-1 switch; its quirks are in xhci-pci.
++CONFIG_USB_XHCI_PCI=y
++# Built in, so a USB stick can be the root or rescue disk without an initramfs.
++CONFIG_USB_STORAGE=y
++CONFIG_USB_UAS=y
+ CONFIG_USB_SERIAL=m
+ CONFIG_USB_SERIAL_FTDI_SIO=m
+ CONFIG_USB_SERIAL_PL2303=m
+-- 
+2.47.3
+

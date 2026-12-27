@@ -1,0 +1,90 @@
+From 03f2e5ec7992c5bcc84da602c9859da71d906271 Mon Sep 17 00:00:00 2001
+From: House Agent <house-agent@localhost>
+Date: Tue, 8 Dec 2026 12:07:11 -0800
+Subject: [PATCH] mfd: qnap-mcu: power-off restarts unless
+ qnap_mcu.allow_poweroff=1; erofs + overlay built in
+
+The MCU power-off (@C0) cuts power until someone presses the button. The
+TS-932PX runs headless, so by default a power-off request restarts the board
+instead (a handler ahead of PSCI SYSTEM_OFF); allow_poweroff=1 restores the
+MCU power-off. The config fragment builds erofs and overlayfs in for the
+A/B root image.
+---
+ arch/arm64/configs/qnap_ts932px.config |  7 +++++-
+ drivers/mfd/qnap-mcu.c                 | 35 +++++++++++++++++++++++---
+ 2 files changed, 37 insertions(+), 5 deletions(-)
+
+diff --git a/arch/arm64/configs/qnap_ts932px.config b/arch/arm64/configs/qnap_ts932px.config
+index 402f95351..5a467f2cb 100644
+--- a/arch/arm64/configs/qnap_ts932px.config
++++ b/arch/arm64/configs/qnap_ts932px.config
+@@ -364,7 +364,12 @@ CONFIG_INOTIFY_USER=y
+ CONFIG_QUOTA=y
+ CONFIG_AUTOFS_FS=y
+ CONFIG_FUSE_FS=m
+-CONFIG_OVERLAY_FS=m
++# Built in for the A/B root (erofs image + overlay) set up by the initramfs.
++CONFIG_OVERLAY_FS=y
++CONFIG_EROFS_FS=y
++CONFIG_EROFS_FS_XATTR=y
++CONFIG_EROFS_FS_POSIX_ACL=y
++CONFIG_EROFS_FS_ZIP=y
+ CONFIG_VFAT_FS=m
+ CONFIG_EXFAT_FS=m
+ CONFIG_NTFS3_FS=m
+diff --git a/drivers/mfd/qnap-mcu.c b/drivers/mfd/qnap-mcu.c
+index 37484cd4f..246a5e551 100644
+--- a/drivers/mfd/qnap-mcu.c
++++ b/drivers/mfd/qnap-mcu.c
+@@ -317,6 +317,26 @@ static int qnap_mcu_power_off(struct sys_off_data *data)
+ 	return NOTIFY_DONE;
+ }
+ 
++/*
++ * On boards where nobody can press the power button remotely (the TS-932PX runs
++ * headless, kexec'd from QTS), a power-off via the MCU ("@C0") cannot be undone
++ * without someone at the box. By default turn power-off into a restart instead;
++ * qnap_mcu.allow_poweroff=1 restores the MCU power-off.
++ */
++static bool allow_poweroff;
++module_param(allow_poweroff, bool, 0444);
++MODULE_PARM_DESC(allow_poweroff, "Let power-off send the MCU power-off command (default: restart instead)");
++
++static int qnap_mcu_poweroff_restarts(struct sys_off_data *data)
++{
++	struct qnap_mcu *mcu = data->cb_data;
++
++	dev_emerg(&mcu->serdev->dev, "power-off requested: restarting instead (qnap_mcu.allow_poweroff=0)\n");
++	do_kernel_restart(NULL);
++	/* No restart handler worked: stop here; the watchdog resets the board. */
++	return NOTIFY_STOP;
++}
++
+ static const struct qnap_mcu_variant qnap_ts133_mcu = {
+ 	.baud_rate = 115200,
+ 	.num_drives = 1,
+@@ -398,10 +418,17 @@ static int qnap_mcu_probe(struct serdev_device *serdev)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = devm_register_sys_off_handler(dev,
+-					    SYS_OFF_MODE_POWER_OFF_PREPARE,
+-					    SYS_OFF_PRIO_DEFAULT,
+-					    &qnap_mcu_power_off, mcu);
++	if (allow_poweroff)
++		ret = devm_register_sys_off_handler(dev,
++						    SYS_OFF_MODE_POWER_OFF_PREPARE,
++						    SYS_OFF_PRIO_DEFAULT,
++						    &qnap_mcu_power_off, mcu);
++	else
++		/* Ahead of PSCI SYSTEM_OFF and any other power-off handler. */
++		ret = devm_register_sys_off_handler(dev,
++						    SYS_OFF_MODE_POWER_OFF,
++						    SYS_OFF_PRIO_FIRMWARE + 1,
++						    &qnap_mcu_poweroff_restarts, mcu);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret,
+ 				     "Failed to register poweroff handler\n");
+-- 
+2.47.3
+

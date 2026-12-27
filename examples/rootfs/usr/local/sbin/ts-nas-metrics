@@ -1,0 +1,281 @@
+#!/usr/bin/python3 -I
+"""ts-nas-metrics: node_exporter textfile metrics for the NAS (ZFS pool state, datasets, SMART).
+
+    ts-nas-metrics zfs     -> /run/ts-metrics/zfs.prom   (crond, every minute)
+    ts-nas-metrics smart   -> /run/ts-metrics/smart.prom (crond, every 15 minutes; never wakes a
+                              disk in standby: smartctl -n standby)
+    ts-nas-metrics zfs|smart --stdout   print instead of writing
+
+Read-only: zpool/zfs/smartctl in JSON mode, /run/ts-nas/import, the key escrow markers on ts-state.
+node_exporter's own zfs collector adds ARC and pool I/O statistics; these add what it lacks:
+whether the expected pool is imported at all, per-vdev errors, scrub age/result, dataset fill and
+keys, snapshot policy health (ts-zfs-snap writes snap.prom), and SMART.
+"""
+import glob
+import json
+import os
+import subprocess
+import sys
+import time
+
+METRICS_DIR = os.environ.get("NAS_METRICS", "/run/ts-metrics")
+STATE = os.environ.get("NAS_STATE", "/var/lib/ts932px/zfs")
+RUN = "/run/ts-nas"
+# zpool health values node_exporter also uses
+HEALTH = ["ONLINE", "DEGRADED", "FAULTED", "OFFLINE", "UNAVAIL", "REMOVED", "SUSPENDED"]
+# SMART attributes worth alerting on (id -> metric suffix)
+ATTRS = {5: "reallocated_sectors", 187: "reported_uncorrectable", 188: "command_timeouts",
+         197: "pending_sectors", 198: "offline_uncorrectable", 199: "udma_crc_errors"}
+# SSD-only attributes (the same ids mean other things on hard disks): 202 = Percent_Lifetime_Remain on
+# Crucial/Micron, whose RAW value is the percentage USED (normalized = remaining).
+SSD_ATTRS = {202: "percent_lifetime_used"}
+
+
+def esc(v):
+    return str(v).replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")
+
+
+def lbl(**kw):
+    return "{" + ",".join('%s="%s"' % (k, esc(v)) for k, v in kw.items()) + "}"
+
+
+def num(v, default=0):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return default
+
+
+def run_json(args):
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None, 127
+    try:
+        return json.loads(p.stdout), p.returncode
+    except ValueError:
+        return None, p.returncode
+
+
+class Out:
+    def __init__(self):
+        self.lines, self.seen = [], set()
+
+    def add(self, name, labels, value, help_=None, typ="gauge"):
+        if name not in self.seen:
+            self.seen.add(name)
+            if help_:
+                self.lines.append("# HELP %s %s" % (name, help_))
+            self.lines.append("# TYPE %s %s" % (name, typ))
+        self.lines.append("%s%s %s" % (name, labels, value))
+
+    def text(self):
+        # group samples by metric name (Prometheus text format wants each family contiguous)
+        fam, order = {}, []
+        cur = None
+        for ln in self.lines:
+            if ln.startswith("# "):
+                cur = ln.split()[2]
+            else:
+                cur = ln.split("{")[0].split(" ")[0]
+            if cur not in fam:
+                fam[cur] = []
+                order.append(cur)
+            fam[cur].append(ln)
+        return "".join(l + "\n" for n in order for l in fam[n])
+
+
+def walk_vdevs(vdevs, out, pool, depth=0):
+    for name, v in (vdevs or {}).items():
+        if depth > 0 or v.get("vdev_type") != "root":
+            leaf = not v.get("vdevs")
+            labels = lbl(pool=pool, vdev=os.path.basename(v.get("path") or name),
+                         type=v.get("vdev_type", "?"), cls=v.get("class", "normal"))
+            out.add("ts932px_zpool_vdev_online", labels, int(v.get("state") == "ONLINE"),
+                    "1 if the vdev is ONLINE.")
+            for kind in ("read", "write", "checksum"):
+                out.add("ts932px_zpool_vdev_errors_total", labels[:-1] + ',kind="%s"}' % kind,
+                        num(v.get(kind + "_errors")),
+                        "Read/write/checksum errors ZFS counted on the vdev since import or zpool clear.",
+                        "counter")
+            if leaf:
+                out.add("ts932px_zpool_vdev_leaf", labels, 1, "1 per disk-level vdev (count them).")
+        walk_vdevs(v.get("vdevs"), out, pool, depth + 1)
+
+
+def zfs_metrics(status, datasets, imports, expected, escrow, props):
+    """status: `zpool status -j --json-int`; datasets: `zfs list -j --json-int`; imports: lines of
+    /run/ts-nas/import; expected: pool names; escrow: pending key files; props: {pool: {prop: value}}."""
+    out = Out()
+    pools = (status or {}).get("pools") or {}
+    for p in sorted(set(expected) | set(pools)):
+        out.add("ts932px_zpool_expected", lbl(pool=p), int(p in expected),
+                "1 if ts-state says this pool should be imported (pool.expected).")
+        out.add("ts932px_zpool_imported", lbl(pool=p), int(p in pools), "1 if the pool is imported.")
+    for ln in imports:
+        kv = dict(x.split("=", 1) for x in ln.split() if "=" in x)
+        if kv.get("pool"):
+            out.add("ts932px_zpool_import_ok", lbl(pool=kv["pool"], how=kv.get("how", ""),
+                    reason=kv.get("reason", "")), int(kv.get("state") == "imported"),
+                    "Result of the boot-time import (ts-zpool-import).")
+    for p, ps in sorted(pools.items()):
+        st = ps.get("state", "?")
+        for h in HEALTH:
+            out.add("ts932px_zpool_health", lbl(pool=p, state=h), int(st == h),
+                    "Pool health (1 for the current state).")
+        out.add("ts932px_zpool_data_errors", lbl(pool=p), num(ps.get("error_count")),
+                "Data errors ZFS could not repair (zpool status -v lists the files).")
+        pr = props.get(p, {})
+        for k in ("size", "allocated", "free"):
+            if k in pr:
+                out.add("ts932px_zpool_%s_bytes" % k, lbl(pool=p), num(pr[k]))
+        if "capacity" in pr:
+            out.add("ts932px_zpool_capacity_ratio", lbl(pool=p), num(pr["capacity"]) / 100.0,
+                    "Allocated share of the pool (zpool list CAP).")
+        if "fragmentation" in pr:
+            out.add("ts932px_zpool_fragmentation_ratio", lbl(pool=p), num(pr["fragmentation"]) / 100.0)
+        sc = ps.get("scan_stats") or {}
+        fn, sst = sc.get("function", "NONE"), sc.get("state", "NONE")
+        out.add("ts932px_zpool_scan_active", lbl(pool=p, function=fn),
+                int(sst == "SCANNING"), "1 while a scrub or resilver runs.")
+        if fn == "SCRUB" and sst in ("FINISHED", "CANCELED"):
+            out.add("ts932px_zpool_scrub_last_end_timestamp_seconds", lbl(pool=p),
+                    num(sc.get("end_time")), "When the last scrub ended.")
+            out.add("ts932px_zpool_scrub_last_errors", lbl(pool=p), num(sc.get("errors")),
+                    "Errors the last scrub found.")
+            out.add("ts932px_zpool_scrub_last_completed", lbl(pool=p), int(sst == "FINISHED"))
+        if fn == "RESILVER" and sst == "FINISHED":
+            out.add("ts932px_zpool_resilver_last_end_timestamp_seconds", lbl(pool=p), num(sc.get("end_time")))
+            out.add("ts932px_zpool_resilver_last_seconds", lbl(pool=p),
+                    num(sc.get("end_time")) - num(sc.get("start_time")), "Duration of the last resilver.")
+        if sst == "SCANNING" and num(sc.get("to_examine")):
+            out.add("ts932px_zpool_scan_progress_ratio", lbl(pool=p, function=fn),
+                    round(num(sc.get("issued")) / num(sc.get("to_examine")), 4))
+        walk_vdevs(ps.get("vdevs"), out, p)
+    for name, d in sorted(((datasets or {}).get("datasets") or {}).items()):
+        pr = d.get("properties") or {}
+        val = lambda k: (pr.get(k) or {}).get("value")
+        l = lbl(dataset=name)
+        for k in ("used", "available", "referenced"):
+            if val(k) is not None:
+                out.add("ts932px_zfs_%s_bytes" % k, l, num(val(k)))
+        q = num(val("quota"))
+        if q:
+            out.add("ts932px_zfs_quota_bytes", l, q, "Dataset quota (only datasets that have one).")
+        if val("encryption") not in (None, "off", "-") and val("keystatus") not in (None, "-"):
+            out.add("ts932px_zfs_key_loaded", l, int(val("keystatus") == "available"),
+                    "1 if the dataset's encryption key is loaded.")
+        if val("canmount") == "on":
+            out.add("ts932px_zfs_mounted", l, int(val("mounted") == "yes"), "1 if the dataset is mounted.")
+    for f in escrow:
+        out.add("ts932px_zfs_key_escrow_pending", lbl(key=os.path.basename(f).replace(".ESCROW-PENDING", "")), 1,
+                "A dataset key not yet stored in 1Password (losing ts-state would lose the data).")
+    out.add("ts932px_nas_metrics_last_run_timestamp_seconds", lbl(part="zfs"), int(time.time()),
+            "When ts-nas-metrics last ran.")
+    return out.text()
+
+
+def smart_metrics(disks):
+    """disks: [(byid, dev, smartctl -j -a JSON, exit status)]"""
+    out = Out()
+    for byid, dev, j, rc in disks:
+        l = lbl(disk=byid, dev=dev)
+        if j is None:
+            out.add("ts932px_smart_readable", l, 0, "1 if smartctl could read the disk this round.")
+            continue
+        if rc & 2 and "power_mode" not in j and not j.get("smart_status"):
+            # -n standby: the disk sleeps; leave its last values alone
+            out.add("ts932px_smart_readable", l, 0)
+            out.add("ts932px_smart_standby", l, 1, "1 if the disk was in standby (not read).")
+            continue
+        out.add("ts932px_smart_readable", l, 1)
+        ss = j.get("smart_status") or {}
+        if "passed" in ss:
+            out.add("ts932px_smart_passed", l, int(bool(ss["passed"])), "SMART overall health (1 = PASSED).")
+        out.add("ts932px_smart_exit_status", l, rc, "smartctl exit status bits (see smartctl(8)).")
+        out.add("ts932px_smart_rotational", l, int(num(j.get("rotation_rate")) > 0))
+        if "power_on_time" in j:
+            out.add("ts932px_smart_power_on_hours", l, num(j["power_on_time"].get("hours")))
+        if "temperature" in j and "current" in j["temperature"]:
+            out.add("ts932px_smart_temperature_celsius", l, num(j["temperature"]["current"]))
+        ssd = num(j.get("rotation_rate")) == 0
+        for a in (j.get("ata_smart_attributes") or {}).get("table", []):
+            if ssd and a.get("id") in SSD_ATTRS:
+                out.add("ts932px_smart_%s" % SSD_ATTRS[a["id"]], l, num((a.get("raw") or {}).get("value")),
+                        "SSD wear: share of rated program/erase life used, in percent (Crucial/Micron attribute 202 raw).")
+            if a.get("id") in ATTRS:
+                out.add("ts932px_smart_%s" % ATTRS[a["id"]], l, num((a.get("raw") or {}).get("value")))
+            if a.get("when_failed") not in (None, ""):
+                out.add("ts932px_smart_attribute_failing", lbl(disk=byid, dev=dev, attr=a.get("name", a.get("id"))),
+                        1, "A normalized attribute at or below its threshold (now or in the past).")
+        tl = ((j.get("ata_smart_self_test_log") or {}).get("standard") or {}).get("table") or []
+        if tl:
+            t = tl[0]
+            out.add("ts932px_smart_selftest_last_passed", lbl(disk=byid, dev=dev, type=(t.get("type") or {}).get("string", "?")),
+                    int(bool((t.get("status") or {}).get("passed", False))), "Result of the newest self-test.")
+            out.add("ts932px_smart_selftest_last_age_hours", l,
+                    max(0, num((j.get("power_on_time") or {}).get("hours")) - num(t.get("lifetime_hours"))))
+    out.add("ts932px_nas_disks_seen", "", len(disks), "Disks found this round.")
+    out.add("ts932px_nas_metrics_last_run_timestamp_seconds", lbl(part="smart"), int(time.time()))
+    return out.text()
+
+
+def collect_zfs():
+    status, _ = run_json(["zpool", "status", "-j", "--json-int"])
+    datasets, _ = run_json(["zfs", "list", "-j", "--json-int", "-t", "filesystem", "-o",
+                            "name,used,available,referenced,quota,encryption,keystatus,mounted,canmount"])
+    props = {}
+    try:
+        for ln in subprocess.run(["zpool", "list", "-Hp", "-o", "name,size,allocated,free,capacity,fragmentation"],
+                                 capture_output=True, text=True, timeout=60).stdout.splitlines():
+            f = ln.split("\t")
+            if len(f) == 6:
+                props[f[0]] = dict(zip(("size", "allocated", "free", "capacity", "fragmentation"), f[1:]))
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    try:
+        expected = [l.strip() for l in open(os.path.join(STATE, "pool.expected")) if l.strip()]
+    except OSError:
+        expected = []
+    try:
+        imports = open(os.path.join(RUN, "import")).read().splitlines()
+    except OSError:
+        imports = []
+    escrow = glob.glob(os.path.join(STATE, "keys", "*.ESCROW-PENDING"))
+    return zfs_metrics(status, datasets, imports, expected, escrow, props)
+
+
+def collect_smart():
+    disks = []
+    ids = subprocess.run(["ts-diskids", "list"], capture_output=True, text=True).stdout.splitlines()
+    for ln in ids:
+        f = ln.split()
+        if len(f) < 2:
+            continue
+        j, rc = run_json(["smartctl", "-j", "-a", "-n", "standby", "/dev/" + f[1]])
+        disks.append((f[0], f[1], j, rc))
+    return smart_metrics(disks)
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] not in ("zfs", "smart"):
+        sys.stderr.write("usage: ts-nas-metrics zfs|smart [--stdout]\n")
+        return 2
+    text = collect_zfs() if argv[1] == "zfs" else collect_smart()
+    if "--stdout" in argv:
+        sys.stdout.write(text)
+        return 0
+    os.makedirs(METRICS_DIR, exist_ok=True)
+    dst = os.path.join(METRICS_DIR, argv[1] + ".prom")
+    tmp = dst + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.replace(tmp, dst)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

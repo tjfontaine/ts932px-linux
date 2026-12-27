@@ -1,0 +1,23 @@
+#!/bin/sh
+# zfs-accel: rerun ZTS's six failures with /dev/fd present, under kcapi and then stock.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+B=/bin/busybox
+$B mount -t proc proc /proc; $B mount -t sysfs sys /sys; $B mount -t devtmpfs dev /dev 2>/dev/null
+mkdir -p /dev/pts /dev/shm; $B mount -t devpts devpts /dev/pts; $B mount -t tmpfs tmpfs /dev/shm; $B mount -t tmpfs tmpfs /run
+ln -sf /proc/self/fd /dev/fd; ln -sf /proc/self/fd/0 /dev/stdin; ln -sf /proc/self/fd/1 /dev/stdout; ln -sf /proc/self/fd/2 /dev/stderr
+$B hostname zts-vm; zgenhostid -f 2>/dev/null
+KR=$(uname -r); L=/zts/rerun.log; : > $L
+{
+for m in kcapi stock; do
+  rmmod zfs 2>/dev/null; rmmod spl 2>/dev/null
+  cp /zts/zfs-$m/*.ko /usr/lib/modules/$KR/extra/; depmod -a; modprobe zfs
+  echo "=== module $m: $(grep -q ' zio_crypt_aead_create' /proc/kallsyms && echo kcapi || echo ICP)"
+  rm -rf /var/tmp/test_results /var/tmp/file-vdev* 2>/dev/null
+  setpriv --reuid 1000 --regid 1000 --init-groups env HOME=/home/zts USER=zts PATH=/usr/bin:/usr/sbin \
+    /usr/share/zfs/zfs-tests.sh -v -r /zts/rerun.run -I 1 2>&1 | grep -E '\] \[(PASS|FAIL|SKIP)|^(PASS|FAIL)'
+  for t in send_encrypted_hierarchy send-wR_encrypted_zvol recv_dedup_encrypted_zvol zfs_load-key_all; do
+    f=$(find /var/tmp/test_results -path "*/$t/merged" | head -1); grep -m2 -E 'ERROR|cannot' "$f" | sed "s|^|  $t: |"
+  done
+done
+} > $L 2>&1
+sync; echo o > /proc/sysrq-trigger

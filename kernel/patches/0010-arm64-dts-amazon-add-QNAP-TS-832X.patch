@@ -1,0 +1,116 @@
+From 2dc64712dd39619594bb1fa3809ae589c381dc1e Mon Sep 17 00:00:00 2001
+From: Pierre Bourdon <delroth@gmail.com>
+Date: Mon, 7 Dec 2026 20:54:09 -0800
+Subject: [PATCH 10/20] arm64: dts: amazon: add QNAP TS-832X
+
+Board file for the QNAP TS-832X (Alpine v2 AL-324): console on uart0,
+the QNAP MCU on uart1, the RX8010 RTC and PCA9543 mux on I2C, the CPU
+thermal zone, and the secure monitor's first megabyte reserved.
+
+From Pierre Bourdon's linux-qnap-tsx32x tree (squashed from several
+commits). Forward-ported to 7.3: the al,alpine-reboot node is gone
+(sp805_wdt restarts the board), I2C is enabled here because the dtsi
+now leaves it disabled, the mux uses the vendor-prefixed "nxp,pca9543"
+compatible with the address/size cells the mux binding wants, and node
+names are generic.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/amazon/Makefile        |  1 +
+ arch/arm64/boot/dts/amazon/qnap-ts832x.dts | 75 ++++++++++++++++++++++
+ 2 files changed, 76 insertions(+)
+ create mode 100644 arch/arm64/boot/dts/amazon/qnap-ts832x.dts
+
+diff --git a/arch/arm64/boot/dts/amazon/Makefile b/arch/arm64/boot/dts/amazon/Makefile
+index ba9e11544..dd16b5874 100644
+--- a/arch/arm64/boot/dts/amazon/Makefile
++++ b/arch/arm64/boot/dts/amazon/Makefile
+@@ -1,3 +1,4 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ dtb-$(CONFIG_ARCH_ALPINE)	+= alpine-v2-evp.dtb
+ dtb-$(CONFIG_ARCH_ALPINE)	+= alpine-v3-evp.dtb
++dtb-$(CONFIG_ARCH_ALPINE)	+= qnap-ts832x.dtb
+diff --git a/arch/arm64/boot/dts/amazon/qnap-ts832x.dts b/arch/arm64/boot/dts/amazon/qnap-ts832x.dts
+new file mode 100644
+index 000000000..64a10ae3a
+--- /dev/null
++++ b/arch/arm64/boot/dts/amazon/qnap-ts832x.dts
+@@ -0,0 +1,75 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * QNAP TS-832X (Annapurna Labs Alpine v2 AL-324)
++ *
++ * Copyright (C) 2020 Pierre Bourdon <delroth@gmail.com>
++ */
++
++#include "alpine-v2.dtsi"
++
++/ {
++	model = "QNAP TS-832X";
++	compatible = "qnap,ts-832x", "al,alpine-v2";
++
++	aliases {
++		serial0 = &uart0;
++		serial1 = &uart1;
++	};
++
++	chosen {
++		stdout-path = "serial0:115200n8";
++	};
++
++	reserved-memory {
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++
++		/* Secure Monitor firmware lives in the lower 0x100000 bytes. */
++		firmware@0 {
++			reg = <0x0 0x0 0x0 0x100000>;
++			no-map;
++		};
++	};
++
++	thermal-zones {
++		cpu-thermal {
++			thermal-sensors = <&thermal0>;
++			polling-delay = <1000>;
++			polling-delay-passive = <250>;
++
++			trips {
++				cpu-crit {
++					type = "critical";
++					temperature = <105000>;
++					hysteresis = <2000>;
++				};
++			};
++		};
++	};
++};
++
++&i2c {
++	status = "okay";
++
++	rtc@32 {
++		compatible = "epson,rx8010";
++		reg = <0x32>;
++	};
++
++	i2c-mux@70 {
++		compatible = "nxp,pca9543";
++		reg = <0x70>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++};
++
++&uart0 {
++	status = "okay";
++};
++
++/* Connected to the QNAP MCU (fan, LEDs, buttons). */
++&uart1 {
++	status = "okay";
++};
+-- 
+2.47.3
+

@@ -1,0 +1,54 @@
+From 5b753093e52bd025a154a910a081e7dc9518951c Mon Sep 17 00:00:00 2001
+From: House Agent <house-agent@localhost>
+Date: Tue, 8 Dec 2026 09:42:33 -0800
+Subject: [PATCH] PCI: al: cap Max_Read_Request_Size at 128 bytes (RTL8125 TX
+ hangs at 4096)
+
+---
+ drivers/pci/controller/dwc/pcie-al.c | 23 +++++++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+
+diff --git a/drivers/pci/controller/dwc/pcie-al.c b/drivers/pci/controller/dwc/pcie-al.c
+index ae687590a..c0d12cc60 100644
+--- a/drivers/pci/controller/dwc/pcie-al.c
++++ b/drivers/pci/controller/dwc/pcie-al.c
+@@ -306,6 +306,8 @@ static int al_pcie_host_init(struct dw_pcie_rp *pp)
+ 	int rc;
+ 
+ 	pp->bridge->child_ops = &al_child_pci_ops;
++	/* see al_pcie_mrrs_quirk() */
++	pp->bridge->no_inc_mrrs = 1;
+ 
+ 	rc = al_pcie_rev_id_get(pcie, &pcie->controller_rev_id);
+ 	if (rc)
+@@ -322,6 +324,27 @@ static int al_pcie_host_init(struct dw_pcie_rp *pp)
+ 	return 0;
+ }
+ 
++/*
++ * Endpoints behind these ports hang on reads larger than 128 bytes: an RTL8125 whose driver set
++ * Max_Read_Request_Size to 4096 received fine but stopped transmitting (TS-932PX). QNAP's
++ * firmware runs every device here at 128, so do the same, and no_inc_mrrs keeps drivers
++ * from raising it again.
++ */
++static void al_pcie_mrrs_quirk(struct pci_dev *dev)
++{
++	struct pci_host_bridge *bridge = pci_find_host_bridge(dev->bus);
++
++	if (!pci_is_pcie(dev) || pci_is_root_bus(dev->bus) ||
++	    bridge->child_ops != &al_child_pci_ops)
++		return;
++	if (pcie_get_readrq(dev) > 128) {
++		pci_info(dev, "limiting Max_Read_Request_Size to 128\n");
++		pcie_set_readrq(dev, 128);
++	}
++}
++DECLARE_PCI_FIXUP_FINAL(PCI_ANY_ID, PCI_ANY_ID, al_pcie_mrrs_quirk);
++DECLARE_PCI_FIXUP_ENABLE(PCI_ANY_ID, PCI_ANY_ID, al_pcie_mrrs_quirk);
++
+ static const struct dw_pcie_host_ops al_pcie_host_ops = {
+ 	.init = al_pcie_host_init,
+ };
+-- 
+2.47.3
+

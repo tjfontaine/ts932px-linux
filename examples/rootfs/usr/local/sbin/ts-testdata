@@ -1,0 +1,35 @@
+#!/bin/sh
+# ts-testdata: test data with a checksum manifest, for the milestone 2 drills (never on real data).
+#   ts-testdata fill <dir> <GiB> [file-MiB]   random files (default 1024 MiB each) + <dir>/MANIFEST.sha256
+#   ts-testdata small <dir> <count>           many small files (4-64 KiB): metadata-heavy data
+#   ts-testdata verify <dir>                  re-read everything; exit 1 on any mismatch or missing file
+# Refuses directories outside a pool's test datasets (path must contain /test).
+set -eu
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+cmd=${1:-}; dir=${2:-}
+case $dir in */test*) ;; *) echo "ts-testdata: only under a test dataset (path with /test)" >&2; exit 2 ;; esac
+mkdir -p "$dir"; cd "$dir"
+case $cmd in
+  fill)
+    gib=${3:?GiB}; mib=${4:-1024}; n=$(( gib * 1024 / mib )); i=0; t0=$(date +%s)
+    while [ $i -lt $n ]; do
+      f=$(printf 'big-%05d.bin' $i)
+      [ -e "$f" ] || { dd if=/dev/urandom of="$f.tmp" bs=1M count="$mib" 2>/dev/null && mv "$f.tmp" "$f" && sha256sum "$f" >> MANIFEST.sha256; }
+      i=$((i + 1))
+    done
+    sync; t=$(( $(date +%s) - t0 )); echo "fill: $n x $mib MiB in $t s ($(( n * mib / (t > 0 ? t : 1) )) MiB/s incl. hashing)" ;;
+  small)
+    c=${3:?count}; i=0; mkdir -p small
+    while [ $i -lt "$c" ]; do
+      f=$(printf 'small/s-%07d' $i)
+      [ -e "$f" ] || { dd if=/dev/urandom of="$f" bs=4k count=$(( (i % 16) + 1 )) 2>/dev/null; sha256sum "$f" >> MANIFEST.sha256; }
+      i=$((i + 1))
+    done; sync; echo "small: $c files" ;;
+  verify)
+    [ -s MANIFEST.sha256 ] || { echo "no MANIFEST.sha256 in $dir" >&2; exit 2; }
+    t0=$(date +%s)
+    bad=$(sha256sum -c MANIFEST.sha256 2>&1 | grep -v ': OK$' || true)
+    if [ -z "$bad" ]; then echo "verify: $(wc -l < MANIFEST.sha256) files OK in $(( $(date +%s) - t0 )) s"
+    else echo "$bad"; echo "verify: MISMATCH"; exit 1; fi ;;
+  *) echo "usage: ts-testdata fill|small|verify <dir> ..." >&2; exit 2 ;;
+esac

@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# One self-returning kexec attempt on the TS-932PX, end to end, with a structured record.
+#   ts-attempt <label> [stage-dir]      default stage dir /var/tmp/qnap-stage2
+# Steps: put the box in QTS (reboots our kernel if it is up), copy the stage dir, jump.sh stage+go,
+# wait for our kernel, run ts-status on it, append a JSON record to the attempts log, and print
+# every check that is worse than the best earlier record. Leaves the box in our kernel with a
+# fresh keep-alive (it returns to QTS by itself after 20 min).
+# Needs: the owner's go for the jump (TJ's standing autonomy covers self-returning attempts).
+set -u
+# One jump at a time, across every session on this host (scheduled, event and interactive runs).
+exec 9>/var/tmp/ts-attempt.lock
+flock -n 9 || { echo "another ts-attempt is running; not jumping"; exit 1; }
+HERE=$(cd "$(dirname "$0")" && pwd)
+LABEL=${1:?label}; STAGE=${2:-/var/tmp/qnap-stage2}
+LOG=$HERE/../attempts.jsonl
+[ -r /var/lib/house-agent/qnap/hosts.env ] && . /var/lib/house-agent/qnap/hosts.env   # NAS= ALT= (not in git)
+: "${NAS:?set NAS in /var/lib/house-agent/qnap/hosts.env}"; ALT=${ALT:-$NAS}
+O="-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5"
+our() { for ip in $NAS $ALT; do timeout 30 ssh $O root@$ip "$@" && return 0; done; return 1; }
+qts() { timeout 60 ssh -o BatchMode=yes -o ConnectTimeout=5 admin@$NAS "$@"; }
+say() { echo "[$(date +%T)] $*"; }
+
+# Only ever act on our own kernel (host-key checking is off; review finding 11).
+ours() { our 'uname -r' 2>/dev/null | grep -q -- '-qnap-ts932px+\{0,1\}$'; }
+# A running slot is judged by ts-health from uptime 90 s over several samples; rebooting before it
+# has decided burns a trial try (iorel-trial/iorel-1 left a good image BAD). Wait for its verdict.
+wait_health() {
+  our '[ -s /run/ts-slot ]' 2>/dev/null || return 0
+  i=0
+  while [ $i -lt 60 ]; do
+    h=$(our 'cat /run/ts-health.state 2>/dev/null; touch /run/keep' 2>/dev/null)
+    case $h in healthy*) say "health: $h"; return 0 ;; esac
+    our 'grep -q "not healthy after" /run/boot.log' 2>/dev/null && { say "health: gave up ($h)"; return 0; }
+    sleep 15; i=$((i + 1))
+  done
+  say "health: no verdict after 15 min ($h)"
+}
+if ours; then
+  wait_health
+  say "our kernel is up: rebooting it into QTS"
+  our 'sync; (sleep 1; reboot -f) >/dev/null 2>&1 &'; sleep 30
+elif our true 2>/dev/null; then
+  say "something other than our kernel answers as root at the NAS address: not touching it"; exit 1
+fi
+until qts 'uname -r' 2>/dev/null | grep -q '^4.2.8'; do sleep 10; done
+say "QTS up"
+# QTS resyncs its md arrays after our kernel's reboot; jump.sh's preflight refuses during a resync.
+i=0; while qts 'grep -qE "resync|recovery" /proc/mdstat' 2>/dev/null && [ $i -lt 90 ]; do
+  [ $i = 0 ] && say "waiting for QTS's md resync"; sleep 20; i=$((i + 1)); done
+( cd "$STAGE" && qts 'mkdir -p /tmp/kx7' && scp -q -o BatchMode=yes kexec_mod_arm64.ko kexec_mod.ko kexec Image \
+    ts932px.dtb initramfs.cpio.gz cmdline jump.sh admin@$NAS:/tmp/kx7/ ) || { say "copy failed"; exit 1; }
+qts 'cd /tmp/kx7 && sh jump.sh stage > stage.log 2>&1 && sh jump.sh go' | tail -1
+qts 'grep ABORT /tmp/kx7/stage.log' 2>/dev/null | sed 's/^/jump.sh stage: /'
+T0=$(date +%s); sleep 15
+NOANSWER=
+until our true 2>/dev/null; do
+  sleep 5; [ $(( $(date +%s) - T0 )) -gt ${WAIT_S:-300} ] && { say "no answer from our kernel in ${WAIT_S:-300} s"; NOANSWER=1; break; }
+done
+UP=$(( $(date +%s) - T0 ))
+if [ -n "$NOANSWER" ]; then
+  ST="ssh fail no answer in ${UP}s"
+  qts 'uname -r' 2>/dev/null | grep -q '^4.2.8' && ST="$ST
+qts info back in QTS"
+else
+  # judge the NICs only once DHCP has had a fair chance (a18 checked eth3 at ~45 s uptime, before its lease);
+  # with an A/B slot, also once its health check has had its first go (uptime 90 s)
+  until our "[ \$(cut -d. -f1 /proc/uptime) -ge ${MIN_UPTIME:-75} ]" 2>/dev/null; do sleep 5; done
+  ST=$(our 'touch /run/keep; sh -s' < "$HERE/ts-status")
+  # with a slot: wait for ts-health's verdict too, so the next jump never interrupts it
+  if [ "${NO_HEALTH_WAIT:-0}" != 1 ]; then wait_health; ST="$ST
+health info $(our 'cat /run/ts-health.state' 2>/dev/null)"; fi
+fi
+echo "$ST"
+STF=$(mktemp); printf '%s\n' "$ST" > "$STF"
+python3 - "$LOG" "$LABEL" "$UP" "$STAGE" "$STF" <<'PY'
+import json, sys, hashlib, os, time
+log, label, up, stage = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+st = open(sys.argv[5]).read()
+checks = {}
+for line in st.splitlines():
+    p = line.split(' ', 2)
+    if len(p) >= 2: checks[p[0]] = {'s': p[1], 'e': p[2] if len(p) > 2 else ''}
+def h(f):
+    try: return hashlib.sha256(open(os.path.join(stage, f), 'rb').read()).hexdigest()[:12]
+    except OSError: return None
+rec = {'time': time.strftime('%Y-%m-%dT%H:%M:%S%z'), 'label': label, 'ssh_after_s': up,
+       'files': {f: h(f) for f in ('Image', 'kexec_mod.ko', 'kexec_mod_arm64.ko', 'initramfs.cpio.gz', 'ts932px.dtb')},
+       'cmdline': open(os.path.join(stage, 'cmdline')).read().strip(), 'checks': checks}
+prev = [json.loads(l) for l in open(log)] if os.path.exists(log) else []
+best = {}
+for p in prev:
+    for k, v in p.get('checks', {}).items():  # smart records (kind: smart) have no checks
+        if v['s'] == 'ok': best[k] = p['label']
+worse = [f"{k} (ok in '{best[k]}')" for k in best if checks.get(k, {}).get('s') != 'ok']
+fails = [k for k, v in checks.items() if v['s'] == 'fail']
+open(log, 'a').write(json.dumps(rec, sort_keys=True) + '\n')
+print('SUMMARY', label, 'fails:', ', '.join(fails) or 'none')
+print('REGRESSIONS:', ', '.join(worse) or 'none')
+PY
+rm -f "$STF"
+echo "Now update docs/hosts/qnap-linux-logbook.md (state table, open work, journal) with this result."

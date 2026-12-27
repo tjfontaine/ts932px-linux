@@ -1,0 +1,44 @@
+D7 encryption benchmark 20261209T075123Z on (none) kernel 7.3.8-qnap-ts932px+
+zfs 2.4.5-1
+backend: ICP (stock); icp_gcm_impl: cycle [fastest] generic 
+kernel gcm(aes): gcm-aes-ce 
+cpu features: aes pmull sha1 sha2 
+
+-- RAM-backed pool (/dev/shm, 256 MiB per test; cold read after export/import)
+ram plain                          write    283.5 MB/s   cpu busy  32.7 % (4 cores)
+ram enc                            write     29.4 MB/s   cpu busy  63.8 % (4 cores)
+ram plain                          read     922.5 MB/s   cpu busy  26.9 % (4 cores)
+ram enc                            read      33.9 MB/s   cpu busy  71.0 % (4 cores)
+
+-- pool tank (7.75G 314K 7.75G), 1 GiB per test
+tank plain                         write    319.1 MB/s   cpu busy  64.4 % (4 cores)
+tank enc                           write     32.6 MB/s   cpu busy  75.8 % (4 cores)
+tank plain (warm)                  read     501.7 MB/s   cpu busy  56.1 % (4 cores)
+tank enc (warm)                    read      33.9 MB/s   cpu busy  78.4 % (4 cores)
+
+report: /tmp/d7-crypto-bench-20261209T075123Z.txt
+d7 rc=0
+NAME   USED  AVAIL  REFER  MOUNTPOINT
+tank   340K  3.73G  32.9K  /tank
+D7 encryption benchmark 20261209T075309Z on (none) kernel 7.3.8-qnap-ts932px+
+zfs 2.4.5-1
+backend: kernel crypto API (zfs-accel patch)
+kernel gcm(aes): gcm-aes-ce 
+cpu features: aes pmull sha1 sha2 
+
+-- RAM-backed pool (/dev/shm, 256 MiB per test; cold read after export/import)
+ram plain                          write    300.3 MB/s   cpu busy  33.4 % (4 cores)
+ram enc                            write    157.8 MB/s   cpu busy  47.6 % (4 cores)
+ram plain                          read     986.9 MB/s   cpu busy  26.1 % (4 cores)
+ram enc                            read     243.4 MB/s   cpu busy  55.7 % (4 cores)
+
+-- pool tank (7.75G 318K 7.75G), 1 GiB per test
+tank plain                         write    238.4 MB/s   cpu busy  55.2 % (4 cores)
+tank enc                           write    130.7 MB/s   cpu busy  58.8 % (4 cores)
+tank plain (warm)                  read     526.9 MB/s   cpu busy  54.2 % (4 cores)
+tank enc (warm)                    read     223.2 MB/s   cpu busy  81.4 % (4 cores)
+
+report: /tmp/d7-crypto-bench-20261209T075309Z.txt
+d7 rc=0
+NAME   USED  AVAIL  REFER  MOUNTPOINT
+tank   351K  3.73G  32.9K  /tank

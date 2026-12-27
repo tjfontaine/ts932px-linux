@@ -1,0 +1,47 @@
+#!/bin/sh
+# ts-reinstall <image.erofs> <sha256> <a|b> [tries]: write a system image into an A/B slot from the
+# initramfs (no slot running), e.g. from the recovery image after both slots failed, and put it on
+# trial. Started from the build host by tools/ts-reinstall (which copies the image into RAM first).
+# The running-system path is ts-update (via ts-push); the first install is ts-install.
+#  - Only from the initramfs: refuses if a slot is running (/run/ts-slot).
+#  - Needs the A/B layout (ts-boot, ts-sys-a/b partitions found by GPT name).
+#  - Refuses to overwrite the slot marked good unless FORCE=1 (that slot may be the broken one).
+#  - Checks SHA-256 and the erofs magic, writes, reads back, copies the image's /boot to
+#    ts-boot:/<slot>/, then `ts-slot set-trial` (default 2 tries). Reboot to try it.
+set -eu
+LOG=/run/boot.log; TS_WHO=ts-reinstall
+. /lib/ts-lib.sh
+die() { echo "ts-reinstall: $*" >&2; exit 1; }
+IMG=${1:?image}; SUM=${2:?sha256}; T=${3:?slot a or b}; TRIES=${4:-2}
+case $T in a|b) ;; *) die "slot must be a or b" ;; esac
+[ ! -s /run/ts-slot ] || die "a slot is running ($(cat /run/ts-slot)): use ts-push / ts-update"
+[ "$(sha256sum "$IMG" | cut -d' ' -f1)" = "$SUM" ] || die "SHA-256 of $IMG does not match"
+[ "$(dd if="$IMG" bs=1 skip=1024 count=4 2>/dev/null | od -An -tx4 | tr -d ' ')" = e0f5e1e2 ] || die "$IMG is not an erofs image"
+sata_up || true   # the disk-free rescue has no SATA driver loaded until now
+BD=$(partbyname ts-boot) || die "no ts-boot partition (first install: ts-install)"
+DEV=$(partbyname ts-sys-$T) || die "no ts-sys-$T partition"
+B=/run/ts/reboot; M=/run/ts/reimg; mkdir -p $B $M
+grep -q " $B " /proc/mounts || mount -t ext4 "$BD" $B
+trap 'umount $M 2>/dev/null || true; umount $B 2>/dev/null || true' EXIT   # || true: set -e would fail the exit
+[ -f $B/slot.env ] || sh /sbin/ts-slot init $B/slot.env
+GOOD=$(sh /sbin/ts-slot show $B/slot.env | sed -n 's/^GOOD=//p')
+[ "$T" != "$GOOD" ] || [ "${FORCE:-0}" = 1 ] || die "slot $T is the good slot; FORCE=1 to overwrite it"
+size=$(stat -c %s "$IMG"); psize=$(( $(cat /sys/class/block/${DEV#/dev/}/size) * 512 ))
+[ "$size" -le "$psize" ] || die "image ($size bytes) larger than $DEV ($psize)"
+sh /sbin/ts-slot clear-trial $B/slot.env $T || die "cannot withdraw slot $T's pending trial"   # review finding 3
+say "writing $IMG ($size bytes) to slot $T ($DEV); good ${GOOD:-none}"
+dd if="$IMG" of="$DEV" bs=1M conv=fsync 2>/dev/null
+echo 3 > /proc/sys/vm/drop_caches
+[ "$(head -c "$size" "$DEV" | sha256sum | cut -d' ' -f1)" = "$SUM" ] || die "read-back of $DEV does not match (slot $T not put on trial)"
+mount -t erofs -o ro "$DEV" $M
+VER=$(cat $M/usr/lib/ts932px/VERSION)
+rm -rf $B/$T.new; mkdir -p $B/$T.new; cp -a $M/boot/. $B/$T.new/; rm -rf $B/$T; mv $B/$T.new $B/$T; sync
+umount $M
+# a good slot that was overwritten is no longer known good
+if [ "$T" = "$GOOD" ]; then
+  sed -i 's/^GOOD=.*/GOOD=/' $B/slot.env && sync
+  say "slot $T was the good slot: GOOD cleared"
+fi
+sh /sbin/ts-slot set-trial $B/slot.env $T "$TRIES" "$VER"
+say "slot $T: image $VER written and put on trial ($TRIES tries); reboot to try it"
+sh /sbin/ts-slot show $B/slot.env

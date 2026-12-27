@@ -1,0 +1,120 @@
+#!/bin/sh
+# ts-services: the NAS services of the image, supervised (no systemd here). Started once by ts-init
+# (hook: `setsid ts-services >/dev/null 2>&1 &` after the fan/health step). It imports the pool,
+# then starts each service and restarts any that exits, checking every 30 s.
+#   ts-services            run (PID 1's child; never returns)
+#   ts-services status     one line per service: <name> <running pid|stopped|disabled>
+# Services: zed (ZFS events), crond (snapshots, scrubs, metrics: /etc/ts932px/crontabs/root),
+# chronyd (NTP), smartd, node_exporter (127.0.0.1:9100, scraped through an SSH tunnel), containerd and dockerd,
+# syslogd + klogd (remote syslog, below).
+# Remote syslog: if ts-state has /var/lib/ts932px/syslog-remote (one line, HOST:PORT; the address stays
+# out of git), busybox syslogd sends every syslog line there over UDP and keeps a local copy in
+# /var/log/messages (ts-state, 2 x 1 MiB), and klogd feeds it the kernel log, which carries every ts-*
+# line (say() writes to /dev/kmsg; klogd replays the boot's log when it starts). The host's rsyslog
+# writes them to /var/log/nas/events.log, which Alloy ships to Loki as job="nas". Both start before the
+# pool import, so a hung import is still visible.
+# The core image carries system pieces only (TJ, 2026-12-08); household services run as apps
+# (Samba, Seafile, Immich, ...): containers with their own life cycle, kept in a registry on the pool
+# and started by the generic runner `ts-apps run` (service "apps"; TJ 2026-12-12; nas/apps/README.md).
+# Docker: /var/lib/docker and /var/lib/containerd are the pool datasets <pool>/docker and
+# <pool>/containerd (mountpoint set by datasets.conf; overlayfs snapshotter on ZFS with block
+# cloning, TJ 2026-12-08) once the pool is imported. Until a pool exists they are bind-mounted from
+# ts-state (ext4). Once /var/lib/ts932px/docker-on-pool exists (written the first time the datasets
+# mount), ts-state is never used again: if the pool does not import, Docker stays down rather than
+# start empty. dockerd starts after containerd answers; a docker failure is logged and
+# retried, never fatal to boot or health (ts-status reports it as info until the role is real).
+# /var/lib/ts932px/services.disable can list service names to keep stopped.
+set -u
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+TS_WHO=ts-services
+. /usr/lib/ts932px/nas-lib.sh
+R=$NAS_RUN/svc
+SERVICES="syslogd klogd chronyd zed crond smartd node_exporter containerd dockerd apps"
+SYSLOG_REMOTE=/var/lib/ts932px/syslog-remote
+
+cmd_of() {
+  case $1 in
+    # NTP from the public pool (the house gateway serves no NTP); never touches the RTC (QTS keeps
+    # local time there)
+    syslogd) echo "syslogd -n -R $(head -1 $SYSLOG_REMOTE | tr -d ' ') -L -O /var/log/messages -s 1024 -b 1" ;;
+    klogd) echo "klogd -n" ;;
+    chronyd) echo "chronyd -d -u root -f /etc/chrony/ts932px.conf" ;;
+    zed) echo "zed -F -p $R/zed.zpid -s $R/zed.state" ;;
+    crond) echo "crond -f -c /etc/ts932px/crontabs -L /var/log/cron.log" ;;
+    smartd) echo "smartd -n -q never -c /etc/smartd.conf -s /var/lib/ts932px/smartd/ -A /var/log/smartd/" ;;
+    node_exporter) echo "prometheus-node-exporter --web.listen-address=127.0.0.1:9100 --collector.textfile.directory=$NAS_METRICS --no-collector.wifi --no-collector.infiniband --no-collector.nfs --no-collector.nfsd" ;;
+    containerd) echo "containerd --config /etc/containerd/config.toml" ;;
+    dockerd) echo "dockerd --config-file /etc/docker/daemon.json" ;;
+    # the generic app runner: starts the enabled apps of the registry on the pool (ts-apps)
+    apps) echo "ts-apps run" ;;
+  esac
+}
+enabled() {
+  grep -qxs "$1" /var/lib/ts932px/services.disable && return 1
+  case $1 in
+    # dockerd needs containerd answering and its data root on ts-state (never on the tmpfs overlay)
+    containerd) mountpoint -q /var/lib/containerd ;;
+    dockerd) mountpoint -q /var/lib/docker && [ -S /run/containerd/containerd.sock ] ;;
+    # and only once the target answers a ping: busybox syslogd drops what it cannot send, and
+    # before DHCP and ARP settle the replayed boot log was lost (m12: 15 of 728 lines arrived)
+    syslogd) grep -qs '^[^ :]\{1,\}:[0-9]\{1,5\} *$' $SYSLOG_REMOTE &&
+             ping -c 1 -W 1 "$(head -1 $SYSLOG_REMOTE | cut -d: -f1)" >/dev/null 2>&1 ;;
+    # klogd after syslogd has its socket (busybox klogd drops lines without one)
+    klogd) running syslogd && [ -S /dev/log ] ;;
+    # the app runner only once dockerd runs (it waits for Docker and the registry itself)
+    apps) running dockerd ;;
+    *) return 0 ;;
+  esac
+}
+running() { [ -s "$R/$1.pid" ] && kill -0 "$(cat "$R/$1.pid")" 2>/dev/null; }
+
+if [ "${1:-run}" = status ]; then
+  for s in $SERVICES; do
+    if running $s; then echo "$s running $(cat $R/$s.pid)"; elif enabled $s; then echo "$s stopped"; else echo "$s disabled"; fi
+  done
+  exit 0
+fi
+
+# one supervisor only (a second copy would start every service twice)
+mkdir -p $R
+if [ -s $R/ts-services.pid ] && [ "$(cat $R/ts-services.pid)" != $$ ] && kill -0 "$(cat $R/ts-services.pid)" 2>/dev/null; then
+  echo "ts-services already runs (pid $(cat $R/ts-services.pid))" >&2; exit 1
+fi
+echo $$ > $R/ts-services.pid
+mkdir -p $R $NAS_METRICS /var/log/smartd /var/lib/ts932px/smartd; mkdir -p -m 0750 /run/chrony
+# Containers: cgroup v2 (no systemd mounts it here), IP forwarding for bridges, data (below).
+mountpoint -q /sys/fs/cgroup || mount -t cgroup2 -o nsdelegate,memory_recursiveprot cgroup2 /sys/fs/cgroup
+echo 1 > /proc/sys/net/ipv4/ip_forward
+start_svc() {  # start service $1 if it is enabled and not running
+  running $1 && return 0
+  enabled $1 || return 0
+  c=$(cmd_of $1)
+  setsid $c >> /var/log/ts-services.$1.log 2>&1 < /dev/null &
+  echo $! > $R/$1.pid
+  nas_log "started $1 (pid $!)"
+}
+# Logging first, so the import and everything after it reach the host
+# (up to 20 s for the network; if it is not there, the loop below starts them later and klogd's replay
+# still carries the boot log)
+i=0; while ! running syslogd && [ $i -lt 20 ]; do start_svc syslogd; running syslogd || sleep 1; i=$((i + 1)); done
+i=0; while [ ! -S /dev/log ] && [ $i -lt 10 ]; do sleep 1; i=$((i + 1)); done; start_svc klogd
+# ts-init loads ZFS in a child (review finding 7): wait for it before any import
+i=0; while [ ! -e /run/ts-modules.done ] && [ $i -lt 60 ]; do sleep 2; i=$((i + 1)); done
+ts-zpool-import
+S=/run/ts/state
+if mountpoint -q /var/lib/docker && mountpoint -q /var/lib/containerd; then
+  nas_log "docker and containerd data on the pool"
+  nas_state_ok && touch /var/lib/ts932px/docker-on-pool
+elif [ -e /var/lib/ts932px/docker-on-pool ]; then
+  nas_log "docker data lives on the pool, which is not mounted: containerd/dockerd stay down"
+elif mountpoint -q $S; then
+  for d in docker containerd; do
+    mkdir -p $S/$d; mountpoint -q /var/lib/$d || mount --bind $S/$d /var/lib/$d
+  done
+else
+  nas_log "ts-state not mounted: containerd/dockerd stay down (their data must not land in RAM)"
+fi
+while :; do
+  for s in $SERVICES; do start_svc $s; done
+  sleep 30
+done

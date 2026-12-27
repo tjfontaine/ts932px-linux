@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# ts-nand-dump: READ-ONLY dumps of every mtd (SPI loader/env, both NAND kernel and rootfs slots,
+# config) plus NAND geometry, bad blocks, QTS's config files and button/GPIO facts, taken from QTS
+# over SSH (admin) and stored on the build host (plan doc "M3: the flash ... 1"). Writes nothing on the box
+# except reading /dev/mtdN. The box must be in QTS (kernel 4.2.8).
+#   ts-nand-dump [out-dir]   default /var/lib/house-agent/qnap/nand-<UTC stamp> (not in git)
+set -euo pipefail
+. /var/lib/house-agent/qnap/hosts.env
+qts() { timeout 600 ssh -o BatchMode=yes -o ConnectTimeout=5 admin@"$NAS" "$@"; }
+qts 'uname -r' | grep -qx 4.2.8 || { echo "the box is not in QTS" >&2; exit 1; }
+O=${1:-/var/lib/house-agent/qnap/nand-$(date -u +%Y%m%dT%H%M%SZ)}; mkdir -p "$O"; chmod 700 "$O"
+
+# 1. Geometry, bad blocks, kernel messages
+qts 'cat /proc/mtd; for m in /sys/class/mtd/mtd[0-9]*; do case $m in *ro) continue;; esac; echo "== ${m##*/}"
+  for f in name type size erasesize writesize subpagesize oobsize oobavail bad_blocks bbt_blocks ecc_strength ecc_step_size corrected_bits ecc_failures numeraseregions flags; do
+    [ -r $m/$f ] && echo "$f=$(cat $m/$f)"; done; done' > "$O/geometry.txt"
+qts 'dmesg | grep -i -E "nand|mtd|bad block|bbt|ubi" ; true' > "$O/dmesg-nand.txt"
+qts 'ls -l /dev/mtd* ; which flash_erase nandwrite nanddump flashcp mtd_debug ubiformat 2>/dev/null; ls /sbin | grep -i -E "flash|nand|mtd|ubi" ; true' > "$O/tools.txt"
+
+# 2. Raw dumps (char devices: data only, through ECC), checksummed on both ends
+n=$(grep -c '^mtd' "$O/geometry.txt" || true)
+for i in $(seq 0 $((n - 1))); do
+  qts "dd if=/dev/mtd$i bs=65536 2>/dev/null" > "$O/mtd$i.bin"
+  r=$(qts "dd if=/dev/mtd$i bs=65536 2>/dev/null | sha256sum" | cut -d' ' -f1)
+  l=$(sha256sum < "$O/mtd$i.bin" | cut -d' ' -f1)
+  [ "$r" = "$l" ] || { echo "mtd$i: checksum differs (box $r, here $l)" >&2; exit 1; }
+  echo "$l  mtd$i.bin" >> "$O/SHA256SUMS"
+done
+# 3. QTS config as files, and button/GPIO facts (read-only)
+qts 'tar -C /tmp/config -cf - .' > "$O/config-files.tar"
+qts 'grep -i -E "button|gpio|reset|copy|led" /etc/model.conf 2>/dev/null; echo ==; ls /sys/class/gpio 2>/dev/null; echo ==;
+  for b in /sbin/hal_app /sbin/hal_util /sbin/hal_daemon; do [ -x $b ] && grep -a -o -i -E "[a-z0-9_ %:=-]*(copy|reset|otc|one.touch)[a-z0-9_ %:=-]*(button|btn|key|gpio)[a-z0-9_ %:=-]*" $b | sort -u | head -60; done; true' > "$O/buttons.txt"
+(cd "$O" && sha256sum config-files.tar geometry.txt >> SHA256SUMS)
+ls -l "$O"; echo "dumps in $O"

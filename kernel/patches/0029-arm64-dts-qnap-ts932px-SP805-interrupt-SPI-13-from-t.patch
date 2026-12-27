@@ -1,0 +1,39 @@
+From 9907b3403a85b03689d42f3a566f16de6c08a44f Mon Sep 17 00:00:00 2001
+From: Timothy J Fontaine <tjfontaine@atxconsulting.com>
+Date: Tue, 8 Dec 2026 21:55:09 -0800
+Subject: [PATCH 29/30] arm64: dts: qnap-ts932px: SP805 interrupt (SPI 13, from
+ the vendor DT) and a 30 s timeout
+
+With the interrupt the sp805 driver panics into kdump on the first expiry
+instead of resetting with no record; timeout-sec is the software timeout
+the watchdog core enforces on top of the ~8.6 s hardware period.
+---
+ arch/arm64/boot/dts/amazon/qnap-ts932px.dts | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/amazon/qnap-ts932px.dts b/arch/arm64/boot/dts/amazon/qnap-ts932px.dts
+index da7f693ff..5823c1c81 100644
+--- a/arch/arm64/boot/dts/amazon/qnap-ts932px.dts
++++ b/arch/arm64/boot/dts/amazon/qnap-ts932px.dts
+@@ -216,6 +216,18 @@ &sbclk {
+ 	clock-frequency = <500000000>;
+ };
+ 
++/*
++ * Vendor DT (wdt0): the SP805's WDOGINT is SPI 13. With it the driver turns
++ * the first expiry into a pretimeout (panic, so kdump records a wedge)
++ * before the hardware reset one period later. timeout-sec is the software
++ * timeout userspace must ping within; the core pings the ~8.6 s hardware
++ * period in between.
++ */
++&watchdog {
++	interrupts = <GIC_SPI 13 IRQ_TYPE_LEVEL_HIGH>;
++	timeout-sec = <30>;
++};
++
+ /* Vendor DT: timer0 is disabled; the arch timer is the time source. */
+ &timer0 {
+ 	status = "disabled";
+-- 
+2.47.3
+

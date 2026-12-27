@@ -1,0 +1,121 @@
+From a6c9c87bbab315bfb4375ea9005992feb1e2995a Mon Sep 17 00:00:00 2001
+From: Pierre Bourdon <delroth@gmail.com>
+Date: Mon, 7 Dec 2026 20:46:05 -0800
+Subject: [PATCH 02/20] arm64: dts: alpine-v2: add I2C, watchdog, PBS, thermal,
+ SerDes and external PCIe
+
+Describe the Alpine v2 blocks that the QNAP TS-x32X boards use and that
+the skeleton alpine-v2.dtsi lacks:
+
+ - the DesignWare I2C controller (RTC, I2C mux, bay LED expander),
+ - the SP805 watchdog, which also provides restart (sp805_wdt registers
+   a restart handler at priority 128, below PSCI's SYSTEM_RESET),
+ - the PBS block and the CPU thermal sensor (used by al_thermal),
+ - the SerDes block (used by al_eth),
+ - the first external PCIe port (DesignWare, pcie-al driver).
+
+Board files enable what they use. Collected from Pierre Bourdon's
+linux-qnap-tsx32x tree (6.0.6/6.12.12 branches); forward-ported to 7.3:
+
+ - the dedicated al,alpine-reboot node and driver are dropped; mainline
+   sp805_wdt has had its own restart handler since 4.20, which does the
+   same register writes at the same priority,
+ - node names follow the generic names (watchdog@, thermal@, pbs@,
+   serdes@) and the SP805 gets both of its clocks, as the binding wants,
+ - I2C and the external PCIe port default to disabled.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/amazon/alpine-v2.dtsi | 55 ++++++++++++++++++++++-
+ 1 file changed, 54 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/amazon/alpine-v2.dtsi b/arch/arm64/boot/dts/amazon/alpine-v2.dtsi
+index 8313b6de6..ad0ddf595 100644
+--- a/arch/arm64/boot/dts/amazon/alpine-v2.dtsi
++++ b/arch/arm64/boot/dts/amazon/alpine-v2.dtsi
+@@ -127,7 +127,7 @@ gic: interrupt-controller@f0200000 {
+ 			#interrupt-cells = <3>;
+ 		};
+ 
+-		pci@fbc00000 {
++		pcie_internal: pci@fbc00000 {
+ 			compatible = "pci-host-ecam-generic";
+ 			device_type = "pci";
+ 			#size-cells = <2>;
+@@ -144,6 +144,25 @@ pci@fbc00000 {
+ 			msi-parent = <&msix>;
+ 		};
+ 
++		pcie_external0: pcie@fb600000 {
++			compatible = "amazon,al-alpine-v2-pcie";
++			device_type = "pci";
++			#size-cells = <2>;
++			#address-cells = <3>;
++			#interrupt-cells = <1>;
++			reg = <0x0 0xfb600000 0x0 0x00100000
++			       0x0 0xfd800000 0x0 0x00010000
++			       0x0 0xfd810000 0x0 0x00001000>;
++			reg-names = "config", "controller", "dbi";
++			bus-range = <0x00 0xff>;
++			interrupts = <GIC_SPI 49 IRQ_TYPE_LEVEL_HIGH>;
++			interrupt-map-mask = <0x00 0 0 7>;
++			interrupt-map = <0x0000 0 0 1 &gic GIC_SPI 41 IRQ_TYPE_LEVEL_HIGH>;
++			ranges = <0x02000000 0x0 0xc0010000 0x0 0xc0010000 0x0 0x07ff0000>;
++			msi-parent = <&msix>;
++			status = "disabled";
++		};
++
+ 		msix: msix@fbe00000 {
+ 			compatible = "al,alpine-msix";
+ 			reg = <0x0 0xfbe00000 0x0 0x100000>;
+@@ -167,6 +186,35 @@ io-bus@fc000000 {
+ 			#size-cells = <1>;
+ 			ranges = <0x0 0x0 0xfc000000 0x2000000>;
+ 
++			i2c: i2c@1880000 {
++				compatible = "snps,designware-i2c";
++				#address-cells = <1>;
++				#size-cells = <0>;
++				reg = <0x1880000 0x1000>;
++				interrupts = <GIC_SPI 21 IRQ_TYPE_LEVEL_HIGH>;
++				clock-frequency = <100000>;
++				status = "disabled";
++			};
++
++			watchdog: watchdog@188c000 {
++				compatible = "arm,sp805", "arm,primecell";
++				reg = <0x188c000 0x1000>;
++				clocks = <&sbclk>, <&sbclk>;
++				clock-names = "wdog_clk", "apb_pclk";
++			};
++
++			pbs: pbs@18a8000 {
++				compatible = "al,alpine-pbs";
++				reg = <0x18a8000 0x1000>;
++				interrupts = <GIC_SPI 0 IRQ_TYPE_LEVEL_HIGH>;
++			};
++
++			thermal0: thermal@1860a00 {
++				compatible = "al,alpine-thermal";
++				reg = <0x1860a00 0x100>;
++				#thermal-sensor-cells = <0>;
++			};
++
+ 			uart0: serial@1883000 {
+ 				compatible = "ns16550a";
+ 				reg = <0x1883000 0x1000>;
+@@ -237,6 +285,11 @@ timer3: timer@1893000 {
+ 				clocks = <&sbclk>;
+ 				status = "disabled";
+ 			};
++
++			serdes: serdes@18c0000 {
++				compatible = "annapurna-labs,al-serdes";
++				reg = <0x18c0000 0x2400>;
++			};
+ 		};
+ 	};
+ };
+-- 
+2.47.3
+

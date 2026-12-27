@@ -1,0 +1,55 @@
+#!/bin/sh
+# ts-zfs-snap: snapshots by policy (crond, hourly). Each dataset whose ts932px:snap property is
+# set (locally or inherited; "none" or "-" = no snapshots) gets snapshots named
+#   auto_<class>-YYYY-mm-dd-HHMM   (UTC; the format Samba's shadow_copy2 reads for "Previous Versions")
+# for each class in the policy, e.g. ts932px:snap=hourly=24,daily=30,weekly=8,monthly=12.
+# A class is due when its newest snapshot is older than its period less 5 minutes. Pruning keeps
+# the newest <count> of each class and only ever destroys auto_<class>-* snapshots of that dataset
+# (never anything else, never recursively). Metrics: /run/ts-metrics/snap.prom.
+#   ts-zfs-snap [-n]      -n: print what it would do
+set -u
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+TS_WHO=ts-zfs-snap
+. /usr/lib/ts932px/nas-lib.sh
+DRY=0; [ "${1:-}" = -n ] && DRY=1
+now=$(date -u +%s); stamp=$(date -u +%Y-%m-%d-%H%M)
+period() { case $1 in hourly) echo 3600 ;; daily) echo 86400 ;; weekly) echo 604800 ;; monthly) echo 2592000 ;; *) echo 0 ;; esac; }
+errs=0; made=0; pruned=0
+T=$(mktemp); trap 'rm -f "$T" "$T".*' EXIT
+zfs get -H -o name,value -t filesystem,volume ts932px:snap > "$T" 2>/dev/null
+: > "$T.prom"
+while read -r ds pol; do
+  case $pol in -|none|"") continue ;; esac
+  zfs list -H -p -t snapshot -o name,creation -s creation -d 1 "$ds" > "$T.s" 2>/dev/null
+  for kv in $(echo "$pol" | tr ',' ' '); do
+    cls=${kv%%=*}; keep=${kv#*=}; per=$(period "$cls")
+    [ "$per" -gt 0 ] && [ "$keep" -gt 0 ] 2>/dev/null || { nas_log "$ds: bad policy item '$kv'"; errs=$((errs + 1)); continue; }
+    newest=$(grep "@auto_$cls-" "$T.s" | tail -1 | cut -f2); newest=${newest:-0}
+    if [ $(( now - newest )) -ge $(( per - 300 )) ]; then
+      if [ $DRY = 1 ]; then echo "would snapshot $ds@auto_$cls-$stamp"
+      elif zfs snapshot "$ds@auto_$cls-$stamp" 2>>/var/log/ts-nas.log; then
+        made=$((made + 1)); newest=$now; printf '%s\t%s\n' "$ds@auto_$cls-$stamp" "$now" >> "$T.s"
+      else nas_log "snapshot $ds@auto_$cls-$stamp failed"; errs=$((errs + 1)); fi
+    fi
+    echo "ts932px_snapshot_newest_timestamp_seconds{dataset=\"$ds\",class=\"$cls\"} $newest" >> "$T.prom"
+    n=$(grep -c "@auto_$cls-" "$T.s")
+    if [ "$n" -gt "$keep" ]; then
+      grep "@auto_$cls-" "$T.s" | head -n $(( n - keep )) | cut -f1 | while read -r snap; do
+        case $snap in "$ds@auto_$cls-"*) ;; *) continue ;; esac
+        if [ $DRY = 1 ]; then echo "would destroy $snap" >&2
+        elif zfs destroy "$snap" 2>>/var/log/ts-nas.log; then echo pruned
+        else nas_log "destroy $snap failed (held?)"; echo err; fi
+      done > "$T.r"
+      pruned=$(( pruned + $(grep -c pruned "$T.r") )); errs=$(( errs + $(grep -c err "$T.r") ))
+    fi
+  done
+done < "$T"
+[ $DRY = 1 ] && exit 0
+{ echo "# HELP ts932px_snapshot_newest_timestamp_seconds Creation time of the newest auto snapshot per dataset and class."
+  echo "# TYPE ts932px_snapshot_newest_timestamp_seconds gauge"
+  cat "$T.prom"; rm -f "$T.prom" "$T.r"
+  echo "ts932px_snapshot_run_timestamp_seconds $now"
+  echo "ts932px_snapshot_run_errors $errs"
+  echo "ts932px_snapshot_run_created $made"
+  echo "ts932px_snapshot_run_pruned $pruned"; } | nas_prom snap.prom
+[ $errs = 0 ]

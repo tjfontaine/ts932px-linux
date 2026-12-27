@@ -1,0 +1,31 @@
+[DEFAULT]
+pre = setup
+quiet = False
+pre_user = root
+user = root
+timeout = 1800
+post_user = root
+post = cleanup
+failsafe_user = root
+failsafe = callbacks/zfs_failsafe
+outputdir = /var/tmp/test_results
+tags = ['functional']
+
+[tests/functional/checksum]
+tests = ['run_edonr_test', 'run_sha2_test', 'run_skein_test', 'run_blake3_test',
+    'filetest_001_pos', 'filetest_002_pos']
+tags = ['functional', 'checksum']
+
+[tests/functional/raidz]
+tests = ['raidz_001_neg', 'raidz_002_pos', 'raidz_dedup_overrun', 'raidz_zinject']
+tags = ['functional', 'raidz']
+
+[tests/functional/redundancy]
+tests = ['redundancy_raidz', 'redundancy_raidz1', 'redundancy_raidz2', 'redundancy_raidz3']
+tags = ['functional', 'redundancy']
+
+[tests/functional/cli_root/zpool_scrub]
+tests = ['zpool_scrub_002_pos', 'zpool_scrub_003_pos', 'zpool_scrub_004_pos',
+    'zpool_scrub_005_pos', 'zpool_scrub_multiple_copies', 'zpool_error_scrub_001_pos',
+    'zpool_error_scrub_002_pos']
+tags = ['functional', 'cli_root', 'zpool_scrub']

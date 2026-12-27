@@ -1,0 +1,4865 @@
+From 69d15b666c800e541f104127dd0488e8301be8c7 Mon Sep 17 00:00:00 2001
+From: Pierre Bourdon <delroth@gmail.com>
+Date: Mon, 7 Dec 2026 20:47:55 -0800
+Subject: [PATCH 04/20] thermal: alpine: import al_thermal from
+ al_thermal-standalone
+
+Import Pierre Bourdon's out-of-tree al_thermal driver verbatim
+(github.com/delroth/al_thermal-standalone, commit b55385e,
+"adapt to latest thermal API changes"), itself extracted from the
+Annapurna Labs code in QNAP's 4.2.8 kernel, and wire it into Kbuild as
+CONFIG_AL_THERMAL.
+
+The source is unchanged here so the forward-port to 7.3 is reviewable
+on its own in the next commit; this commit alone does not build.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/thermal/Kconfig                       |    9 +
+ drivers/thermal/Makefile                      |    1 +
+ drivers/thermal/alpine/Makefile               |    6 +
+ drivers/thermal/alpine/al_hal_common.h        |   83 +
+ drivers/thermal/alpine/al_hal_pbs_regs.h      | 2794 +++++++++++++++++
+ drivers/thermal/alpine/al_hal_pbs_utils.c     |  107 +
+ drivers/thermal/alpine/al_hal_pbs_utils.h     |  161 +
+ drivers/thermal/alpine/al_hal_plat_services.h |  224 ++
+ drivers/thermal/alpine/al_hal_plat_types.h    |  123 +
+ drivers/thermal/alpine/al_hal_reg_utils.h     |  202 ++
+ .../thermal/alpine/al_hal_thermal_sensor.c    |  308 ++
+ .../thermal/alpine/al_hal_thermal_sensor.h    |  212 ++
+ .../alpine/al_hal_thermal_sensor_regs.h       |  138 +
+ drivers/thermal/alpine/al_hal_types.h         |  116 +
+ drivers/thermal/alpine/al_thermal_main.c      |  234 ++
+ 15 files changed, 4718 insertions(+)
+ create mode 100644 drivers/thermal/alpine/Makefile
+ create mode 100644 drivers/thermal/alpine/al_hal_common.h
+ create mode 100644 drivers/thermal/alpine/al_hal_pbs_regs.h
+ create mode 100644 drivers/thermal/alpine/al_hal_pbs_utils.c
+ create mode 100644 drivers/thermal/alpine/al_hal_pbs_utils.h
+ create mode 100644 drivers/thermal/alpine/al_hal_plat_services.h
+ create mode 100644 drivers/thermal/alpine/al_hal_plat_types.h
+ create mode 100644 drivers/thermal/alpine/al_hal_reg_utils.h
+ create mode 100644 drivers/thermal/alpine/al_hal_thermal_sensor.c
+ create mode 100644 drivers/thermal/alpine/al_hal_thermal_sensor.h
+ create mode 100644 drivers/thermal/alpine/al_hal_thermal_sensor_regs.h
+ create mode 100644 drivers/thermal/alpine/al_hal_types.h
+ create mode 100644 drivers/thermal/alpine/al_thermal_main.c
+
+diff --git a/drivers/thermal/Kconfig b/drivers/thermal/Kconfig
+index 810eecced..ecbf9daee 100644
+--- a/drivers/thermal/Kconfig
++++ b/drivers/thermal/Kconfig
+@@ -263,6 +263,15 @@ config HISI_THERMAL
+ 	  thermal framework. cpufreq is used as the cooling device to throttle
+ 	  CPUs when the passive trip is crossed.
+ 
++config AL_THERMAL
++	tristate "Annapurna Labs Alpine thermal sensor"
++	depends on ARCH_ALPINE || COMPILE_TEST
++	depends on OF && HAS_IOMEM
++	help
++	  Support for the on-die temperature sensor of Annapurna Labs Alpine
++	  SoCs (as found in QNAP TS-x32X NAS units). The sensor registers a
++	  device-tree thermal zone and a hwmon device.
++
+ config IMX_THERMAL
+ 	tristate "Temperature sensor driver for Freescale i.MX SoCs"
+ 	depends on ARCH_MXC || COMPILE_TEST
+diff --git a/drivers/thermal/Makefile b/drivers/thermal/Makefile
+index 3b249195c..ad49c06a7 100644
+--- a/drivers/thermal/Makefile
++++ b/drivers/thermal/Makefile
+@@ -70,3 +70,4 @@ obj-$(CONFIG_SPRD_THERMAL)	+= sprd_thermal.o
+ obj-$(CONFIG_KHADAS_MCU_FAN_THERMAL)	+= khadas_mcu_fan.o
+ obj-$(CONFIG_LOONGSON2_THERMAL)	+= loongson2_thermal.o
+ obj-$(CONFIG_THERMAL_CORE_TESTING)	+= testing/
++obj-$(CONFIG_AL_THERMAL)	+= alpine/
+diff --git a/drivers/thermal/alpine/Makefile b/drivers/thermal/alpine/Makefile
+new file mode 100644
+index 000000000..00cd6fa54
+--- /dev/null
++++ b/drivers/thermal/alpine/Makefile
+@@ -0,0 +1,6 @@
++# SPDX-License-Identifier: GPL-2.0
++# Annapurna Labs Alpine CPU thermal sensor (vendor HAL from QNAP's 4.2.8 kernel)
++ccflags-y += -I$(src)
++
++obj-$(CONFIG_AL_THERMAL) += al_thermal.o
++al_thermal-y := al_thermal_main.o al_hal_thermal_sensor.o al_hal_pbs_utils.o
+diff --git a/drivers/thermal/alpine/al_hal_common.h b/drivers/thermal/alpine/al_hal_common.h
+new file mode 100644
+index 000000000..e5d64c88c
+--- /dev/null
++++ b/drivers/thermal/alpine/al_hal_common.h
+@@ -0,0 +1,83 @@
++/*******************************************************************************
++Copyright (C) 2015 Annapurna Labs Ltd.
++
++This file may be licensed under the terms of the Annapurna Labs Commercial
++License Agreement.
++
++Alternatively, this file can be distributed under the terms of the GNU General
++Public License V2 as published by the Free Software Foundation and can be
++found at http://www.gnu.org/licenses/gpl-2.0.html
++
++Alternatively, redistribution and use in source and binary forms, with or
++without modification, are permitted provided that the following conditions are
++met:
++
++    *     Redistributions of source code must retain the above copyright notice,
++this list of conditions and the following disclaimer.
++
++    *     Redistributions in binary form must reproduce the above copyright
++notice, this list of conditions and the following disclaimer in
++the documentation and/or other materials provided with the
++distribution.
++
++THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
++ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
++WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
++ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
++(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
++LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
++ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
++SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++*******************************************************************************/
++
++/**
++ * @defgroup group_common HAL Common Layer
++ * Includes all common header files used by HAL
++ *  @{
++ * @file   al_hal_common.h
++ *
++ */
++
++#ifndef __AL_HAL_COMMON_H__
++#define __AL_HAL_COMMON_H__
++
++#include "al_hal_plat_types.h"
++#include "al_hal_plat_services.h"
++
++#include "al_hal_types.h"
++#include "al_hal_reg_utils.h"
++
++/* Get the maximal value out of two typed values */
++#define al_max_t(type, x, y) ({		\
++	type __max1 = (x);			\
++	type __max2 = (y);			\
++	__max1 > __max2 ? __max1 : __max2; })
++
++/* Get the minimal value out of two typed values */
++#define al_min_t(type, x, y) ({		\
++	type __min1 = (x);			\
++	type __min2 = (y);			\
++	__min1 < __min2 ? __min1 : __min2; })
++
++/* Get the number of elements in an array */
++#define AL_ARR_SIZE(arr) (sizeof(arr) / sizeof((arr)[0]))
++
++/* Get the offset of a member of a struct */
++#define al_offsetof(st, m) ((size_t)(&((st *)0)->m))
++
++/* Get the pointer of the container structure of given pointer */
++#define al_container_of(ptr, type, member) ({ \
++		const typeof(((type *)0)->member) * __mptr = (ptr); \
++		(type *)((uintptr_t)__mptr - al_offsetof(type, member)); \
++	})
++
++/* Count number of 1-bits */
++#ifndef al_popcount
++#define al_popcount(x)		__builtin_popcount(x)
++#endif
++
++/** @} end of Common group */
++#endif				/* __AL_HAL_COMMON_H__ */
+diff --git a/drivers/thermal/alpine/al_hal_pbs_regs.h b/drivers/thermal/alpine/al_hal_pbs_regs.h
+new file mode 100644
+index 000000000..67c8dd07b
+--- /dev/null
++++ b/drivers/thermal/alpine/al_hal_pbs_regs.h
+@@ -0,0 +1,2794 @@
++/*******************************************************************************
++Copyright (C) 2015 Annapurna Labs Ltd.
++
++This file may be licensed under the terms of the Annapurna Labs Commercial
++License Agreement.
++
++Alternatively, this file can be distributed under the terms of the GNU General
++Public License V2 as published by the Free Software Foundation and can be
++found at http://www.gnu.org/licenses/gpl-2.0.html
++
++Alternatively, redistribution and use in source and binary forms, with or
++without modification, are permitted provided that the following conditions are
++met:
++
++    *     Redistributions of source code must retain the above copyright notice,
++this list of conditions and the following disclaimer.
++
++    *     Redistributions in binary form must reproduce the above copyright
++notice, this list of conditions and the following disclaimer in
++the documentation and/or other materials provided with the
++distribution.
++
++THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
++ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
++WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
++ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
++(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
++LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
++ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
++SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++*******************************************************************************/
++
++/**
++ *  @{
++ * @file   al_hal_pbs_regs.h
++ *
++ * @brief ... registers
++ *
++ */
++
++#ifndef __AL_HAL_PBS_REGS_H__
++#define __AL_HAL_PBS_REGS_H__
++
++#include "al_hal_plat_types.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++/*
++* Unit Registers
++*/
++
++
++
++struct al_pbs_unit {
++	/* [0x0] Conf_bus, Configuration of the SB */
++	uint32_t conf_bus;
++	/* [0x4] PASW high */
++	uint32_t dram_0_nb_bar_high;
++	/* [0x8] PASW low */
++	uint32_t dram_0_nb_bar_low;
++	/* [0xc] PASW high */
++	uint32_t dram_1_nb_bar_high;
++	/* [0x10] PASW low */
++	uint32_t dram_1_nb_bar_low;
++	/* [0x14] PASW high */
++	uint32_t dram_2_nb_bar_high;
++	/* [0x18] PASW low */
++	uint32_t dram_2_nb_bar_low;
++	/* [0x1c] PASW high */
++	uint32_t dram_3_nb_bar_high;
++	/* [0x20] PASW low */
++	uint32_t dram_3_nb_bar_low;
++	/* [0x24] PASW high */
++	uint32_t msix_nb_bar_high;
++	/* [0x28] PASW low */
++	uint32_t msix_nb_bar_low;
++	/* [0x2c] PASW high */
++	uint32_t dram_0_sb_bar_high;
++	/* [0x30] PASW low */
++	uint32_t dram_0_sb_bar_low;
++	/* [0x34] PASW high */
++	uint32_t dram_1_sb_bar_high;
++	/* [0x38] PASW low */
++	uint32_t dram_1_sb_bar_low;
++	/* [0x3c] PASW high */
++	uint32_t dram_2_sb_bar_high;
++	/* [0x40] PASW low */
++	uint32_t dram_2_sb_bar_low;
++	/* [0x44] PASW high */
++	uint32_t dram_3_sb_bar_high;
++	/* [0x48] PASW low */
++	uint32_t dram_3_sb_bar_low;
++	/* [0x4c] PASW high */
++	uint32_t msix_sb_bar_high;
++	/* [0x50] PASW low */
++	uint32_t msix_sb_bar_low;
++	/* [0x54] PASW high */
++	uint32_t pcie_mem0_bar_high;
++	/* [0x58] PASW low */
++	uint32_t pcie_mem0_bar_low;
++	/* [0x5c] PASW high */
++	uint32_t pcie_mem1_bar_high;
++	/* [0x60] PASW low */
++	uint32_t pcie_mem1_bar_low;
++	/* [0x64] PASW high */
++	uint32_t pcie_mem2_bar_high;
++	/* [0x68] PASW low */
++	uint32_t pcie_mem2_bar_low;
++	/* [0x6c] PASW high */
++	uint32_t pcie_ext_ecam0_bar_high;
++	/* [0x70] PASW low */
++	uint32_t pcie_ext_ecam0_bar_low;
++	/* [0x74] PASW high */
++	uint32_t pcie_ext_ecam1_bar_high;
++	/* [0x78] PASW low */
++	uint32_t pcie_ext_ecam1_bar_low;
++	/* [0x7c] PASW high */
++	uint32_t pcie_ext_ecam2_bar_high;
++	/* [0x80] PASW low */
++	uint32_t pcie_ext_ecam2_bar_low;
++	/* [0x84] PASW high */
++	uint32_t pbs_nor_bar_high;
++	/* [0x88] PASW low */
++	uint32_t pbs_nor_bar_low;
++	/* [0x8c] PASW high */
++	uint32_t pbs_spi_bar_high;
++	/* [0x90] PASW low */
++	uint32_t pbs_spi_bar_low;
++	uint32_t rsrvd_0[3];
++	/* [0xa0] PASW high */
++	uint32_t pbs_nand_bar_high;
++	/* [0xa4] PASW low */
++	uint32_t pbs_nand_bar_low;
++	/* [0xa8] PASW high */
++	uint32_t pbs_int_mem_bar_high;
++	/* [0xac] PASW low */
++	uint32_t pbs_int_mem_bar_low;
++	/* [0xb0] PASW high */
++	uint32_t pbs_boot_bar_high;
++	/* [0xb4] PASW low */
++	uint32_t pbs_boot_bar_low;
++	/* [0xb8] PASW high */
++	uint32_t nb_int_bar_high;
++	/* [0xbc] PASW low */
++	uint32_t nb_int_bar_low;
++	/* [0xc0] PASW high */
++	uint32_t nb_stm_bar_high;
++	/* [0xc4] PASW low */
++	uint32_t nb_stm_bar_low;
++	/* [0xc8] PASW high */
++	uint32_t pcie_ecam_int_bar_high;
++	/* [0xcc] PASW low */
++	uint32_t pcie_ecam_int_bar_low;
++	/* [0xd0] PASW high */
++	uint32_t pcie_mem_int_bar_high;
++	/* [0xd4] PASW low */
++	uint32_t pcie_mem_int_bar_low;
++	/* [0xd8] Control */
++	uint32_t winit_cntl;
++	/* [0xdc] Control */
++	uint32_t latch_bars;
++	/* [0xe0] Control */
++	uint32_t pcie_conf_0;
++	/* [0xe4] Control */
++	uint32_t pcie_conf_1;
++	/* [0xe8] Control */
++	uint32_t serdes_mux_pipe;
++	/* [0xec] Control */
++	uint32_t dma_io_master_map;
++	/* [0xf0] Status */
++	uint32_t i2c_pld_status_high;
++	/* [0xf4] Status */
++	uint32_t i2c_pld_status_low;
++	/* [0xf8] Status */
++	uint32_t spi_dbg_status_high;
++	/* [0xfc] Status */
++	uint32_t spi_dbg_status_low;
++	/* [0x100] Status */
++	uint32_t spi_mst_status_high;
++	/* [0x104] Status */
++	uint32_t spi_mst_status_low;
++	/* [0x108] Log */
++	uint32_t mem_pbs_parity_err_high;
++	/* [0x10c] Log */
++	uint32_t mem_pbs_parity_err_low;
++	/* [0x110] Log */
++	uint32_t boot_strap;
++	/* [0x114] Conf */
++	uint32_t cfg_axi_conf_0;
++	/* [0x118] Conf */
++	uint32_t cfg_axi_conf_1;
++	/* [0x11c] Conf */
++	uint32_t cfg_axi_conf_2;
++	/* [0x120] Conf */
++	uint32_t cfg_axi_conf_3;
++	/* [0x124] Conf */
++	uint32_t spi_mst_conf_0;
++	/* [0x128] Conf */
++	uint32_t spi_mst_conf_1;
++	/* [0x12c] Conf */
++	uint32_t spi_slv_conf_0;
++	/* [0x130] Conf */
++	uint32_t apb_mem_conf_int;
++	/* [0x134] PASW remap register */
++	uint32_t sb2nb_cfg_dram_remap;
++	/* [0x138] Control */
++	uint32_t pbs_mux_sel_0;
++	/* [0x13c] Control */
++	uint32_t pbs_mux_sel_1;
++	/* [0x140] Control */
++	uint32_t pbs_mux_sel_2;
++	/* [0x144] Control */
++	uint32_t pbs_mux_sel_3;
++	/* [0x148] PASW high */
++	uint32_t sb_int_bar_high;
++	/* [0x14c] PASW low */
++	uint32_t sb_int_bar_low;
++	/* [0x150] log */
++	uint32_t ufc_pbs_parity_err_high;
++	/* [0x154] log */
++	uint32_t ufc_pbs_parity_err_low;
++	/* [0x158] Cntl – internal */
++	uint32_t gen_conf;
++	/* [0x15c] Device ID and Rev ID */
++	uint32_t chip_id;
++	/* [0x160] Status – internal */
++	uint32_t uart0_debug;
++	/* [0x164] Status – internal */
++	uint32_t uart1_debug;
++	/* [0x168] Status - internal */
++	uint32_t uart2_debug;
++	/* [0x16c] Status - internal */
++	uint32_t uart3_debug;
++	/* [0x170] Control - internal */
++	uint32_t uart0_conf_status;
++	/* [0x174] Control - internal */
++	uint32_t uart1_conf_status;
++	/* [0x178] Control - internal */
++	uint32_t uart2_conf_status;
++	/* [0x17c] Control - internal */
++	uint32_t uart3_conf_status;
++	/* [0x180] Control - internal */
++	uint32_t gpio0_conf_status;
++	/* [0x184] Control - internal */
++	uint32_t gpio1_conf_status;
++	/* [0x188] Control - internal */
++	uint32_t gpio2_conf_status;
++	/* [0x18c] Control - internal */
++	uint32_t gpio3_conf_status;
++	/* [0x190] Control - internal */
++	uint32_t gpio4_conf_status;
++	/* [0x194] Control - internal */
++	uint32_t i2c_gen_conf_status;
++	/* [0x198] Control - internal */
++	uint32_t i2c_gen_debug;
++	/* [0x19c] Cntl */
++	uint32_t watch_dog_reset_out;
++	/* [0x1a0] Cntl */
++	uint32_t otp_magic_num;
++	/*
++	 * [0x1a4] Control - internal
++	 */
++	uint32_t otp_cntl;
++	/* [0x1a8] Cfg – internal */
++	uint32_t otp_cfg_0;
++	/* [0x1ac] Cfg - internal */
++	uint32_t otp_cfg_1;
++	/* [0x1b0] Cfg - internal */
++	uint32_t otp_cfg_3;
++	/* [0x1b4] Cfg */
++	uint32_t cfg_nand_0;
++	/* [0x1b8] Cfg */
++	uint32_t cfg_nand_1;
++	/* [0x1bc] Cfg-- timing parameters internal. */
++	uint32_t cfg_nand_2;
++	/* [0x1c0] Cfg – internal */
++	uint32_t cfg_nand_3;
++	/* [0x1c4] PASW high */
++	uint32_t nb_nic_regs_bar_high;
++	/* [0x1c8] PASW low */
++	uint32_t nb_nic_regs_bar_low;
++	/* [0x1cc] PASW high */
++	uint32_t sb_nic_regs_bar_high;
++	/* [0x1d0] PASW low */
++	uint32_t sb_nic_regs_bar_low;
++	/* [0x1d4] Control */
++	uint32_t serdes_mux_multi_0;
++	/* [0x1d8] Control */
++	uint32_t serdes_mux_multi_1;
++	/* [0x1dc] Control – not in use any more – internal */
++	uint32_t pbs_ulpi_mux_conf;
++	/* [0x1e0] Cntl */
++	uint32_t wr_once_dbg_dis_ovrd_reg;
++	/* [0x1e4] Cntl – internal */
++	uint32_t gpio5_conf_status;
++	/* [0x1e8] PASW high */
++	uint32_t pcie_mem3_bar_high;
++	/* [0x1ec] PASW low */
++	uint32_t pcie_mem3_bar_low;
++	/* [0x1f0] PASW high */
++	uint32_t pcie_mem4_bar_high;
++	/* [0x1f4] PASW low */
++	uint32_t pcie_mem4_bar_low;
++	/* [0x1f8] PASW high */
++	uint32_t pcie_mem5_bar_high;
++	/* [0x1fc] PASW low */
++	uint32_t pcie_mem5_bar_low;
++	/* [0x200] PASW high */
++	uint32_t pcie_ext_ecam3_bar_high;
++	/* [0x204] PASW low */
++	uint32_t pcie_ext_ecam3_bar_low;
++	/* [0x208] PASW high */
++	uint32_t pcie_ext_ecam4_bar_high;
++	/* [0x20c] PASW low */
++	uint32_t pcie_ext_ecam4_bar_low;
++	/* [0x210] PASW high */
++	uint32_t pcie_ext_ecam5_bar_high;
++	/* [0x214] PASW low */
++	uint32_t pcie_ext_ecam5_bar_low;
++	/* [0x218] PASW high */
++	uint32_t low_latency_sram_bar_high;
++	/* [0x21c] PASW low */
++	uint32_t low_latency_sram_bar_low;
++	/* [0x220] Control */
++	uint32_t pbs_mux_sel_4;
++	/* [0x224] Control */
++	uint32_t pbs_mux_sel_5;
++	/* [0x228] Control */
++	uint32_t serdes_mux_eth;
++	/* [0x22c] Control */
++	uint32_t serdes_mux_pcie;
++	/* [0x230] Control */
++	uint32_t serdes_mux_sata;
++	uint32_t rsrvd[7];
++};
++struct al_pbs_low_latency_sram_remap {
++	/* [0x0] PBS MEM Remap */
++	uint32_t bar1_orig;
++	/* [0x4] PBS MEM Remap */
++	uint32_t bar1_remap;
++	/* [0x8] ETH0 MEM Remap */
++	uint32_t bar2_orig;
++	/* [0xc] ETH0 MEM Remap */
++	uint32_t bar2_remap;
++	/* [0x10] ETH1 MEM Remap */
++	uint32_t bar3_orig;
++	/* [0x14] ETH1 MEM Remap */
++	uint32_t bar3_remap;
++	/* [0x18] ETH2 MEM Remap */
++	uint32_t bar4_orig;
++	/* [0x1c] ETH2 MEM Remap */
++	uint32_t bar4_remap;
++	/* [0x20] ETH3 MEM Remap */
++	uint32_t bar5_orig;
++	/* [0x24] ETH3 MEM Remap */
++	uint32_t bar5_remap;
++	/* [0x28] CRYPTO0 MEM Remap */
++	uint32_t bar6_orig;
++	/* [0x2c] CRYPTO0 MEM Remap */
++	uint32_t bar6_remap;
++	/* [0x30] RAID0 MEM Remap */
++	uint32_t bar7_orig;
++	/* [0x34] RAID0 MEM Remap */
++	uint32_t bar7_remap;
++	/* [0x38] CRYPTO1 MEM Remap */
++	uint32_t bar8_orig;
++	/* [0x3c] CRYPTO1 MEM Remap */
++	uint32_t bar8_remap;
++	/* [0x40] RAID1 MEM Remap */
++	uint32_t bar9_orig;
++	/* [0x44] RAID2 MEM Remap */
++	uint32_t bar9_remap;
++	/* [0x48] RESERVED MEM Remap */
++	uint32_t bar10_orig;
++	/* [0x4c] RESERVED MEM Remap */
++	uint32_t bar10_remap;
++};
++struct al_pbs_target_id_enforcement {
++	/* [0x0] target enforcement */
++	uint32_t cpu;
++	/* [0x4] target enforcement mask (bits which are 0 are not compared) */
++	uint32_t cpu_mask;
++	/* [0x8] target enforcement */
++	uint32_t debug_nb;
++	/* [0xc] target enforcement mask (bits which are 0 are not compared) */
++	uint32_t debug_nb_mask;
++	/* [0x10] target enforcement */
++	uint32_t debug_sb;
++	/* [0x14] target enforcement mask (bits which are 0 are not compared) */
++	uint32_t debug_sb_mask;
++	/* [0x18] target enforcement */
++	uint32_t eth_0;
++	/* [0x1c] target enforcement mask (bits which are 0 are not compared) */
++	uint32_t eth_0_mask;
++	/* [0x20] target enforcement */
++	uint32_t eth_1;
++	/* [0x24] target enforcement mask (bits which are 0 are not compared) */
++	uint32_t eth_1_mask;
++	/* [0x28] target enforcement */
++	uint32_t eth_2;
++	/* [0x2c] target enforcement mask (bits which are 0 are not compared) */
++	uint32_t eth_2_mask;
++	/* [0x30] target enforcement */
++	uint32_t eth_3;
++	/* [0x34] target enforcement mask (bits which are 0 are not compared) */
++	uint32_t eth_3_mask;
++	/* [0x38] target enforcement */
++	uint32_t sata_0;
++	/* [0x3c] target enforcement mask (bits which are 0 are not compared) */
++	uint32_t sata_0_mask;
++	/* [0x40] target enforcement */
++	uint32_t sata_1;
++	/* [0x44] target enforcement mask (bits which are 0 are not compared) */
++	uint32_t sata_1_mask;
++	/* [0x48] target enforcement */
++	uint32_t crypto_0;
++	/* [0x4c] target enforcement mask (bits which are 0 are not compared) */
++	uint32_t crypto_0_mask;
++	/* [0x50] target enforcement */
++	uint32_t crypto_1;
++	/* [0x54] target enforcement mask (bits which are 0 are not compared) */
++	uint32_t crypto_1_mask;
++	/* [0x58] target enforcement */
++	uint32_t pcie_0;
++	/* [0x5c] target enforcement mask (bits which are 0 are not compared) */
++	uint32_t pcie_0_mask;
++	/* [0x60] target enforcement */
++	uint32_t pcie_1;
++	/* [0x64] target enforcement mask (bits which are 0 are not compared) */
++	uint32_t pcie_1_mask;
++	/* [0x68] target enforcement */
++	uint32_t pcie_2;
++	/* [0x6c] target enforcement mask (bits which are 0 are not compared) */
++	uint32_t pcie_2_mask;
++	/* [0x70] target enforcement */
++	uint32_t pcie_3;
++	/* [0x74] target enforcement mask (bits which are 0 are not compared) */
++	uint32_t pcie_3_mask;
++	/* [0x78] Control */
++	uint32_t latch;
++	uint32_t rsrvd[9];
++};
++
++struct al_pbs_regs {
++	struct al_pbs_unit unit;					/* [0x0] */
++	struct al_pbs_low_latency_sram_remap low_latency_sram_remap;	/* [0x250] */
++	uint32_t rsrvd_0[24];
++	uint32_t iofic_base;						/* [0x300] */
++	uint32_t rsrvd_1[63];
++	struct al_pbs_target_id_enforcement target_id_enforcement;	/* [0x400] */
++};
++
++
++/*
++* Registers Fields
++*/
++
++
++/**** conf_bus register ****/
++/* Read slave error enable */
++#define PBS_UNIT_CONF_BUS_RD_SLVERR_EN   (1 << 0)
++/* Write slave error enable */
++#define PBS_UNIT_CONF_BUS_WR_SLVERR_EN   (1 << 1)
++/* Read decode error enable */
++#define PBS_UNIT_CONF_BUS_RD_DECERR_EN   (1 << 2)
++/* Write decode error enable */
++#define PBS_UNIT_CONF_BUS_WR_DECERR_EN   (1 << 3)
++/* For debug clear the APB SM */
++#define PBS_UNIT_CONF_BUS_CLR_APB_FSM    (1 << 4)
++/* For debug clear the WFIFO */
++#define PBS_UNIT_CONF_BUS_CLR_WFIFO_CLEAR (1 << 5)
++/* Arbiter between read and write channel */
++#define PBS_UNIT_CONF_BUS_WRR_CNT_MASK   0x000001C0
++#define PBS_UNIT_CONF_BUS_WRR_CNT_SHIFT  6
++
++
++/* general PASWS */
++/* window size = 2 ^ (15 + win_size), zero value disable the win ... */
++#define PBS_PASW_WIN_SIZE_MASK 0x0000003F
++#define PBS_PASW_WIN_SIZE_SHIFT 0
++/* reserved fields */
++#define PBS_PASW_BAR_LOW_RSRVD_MASK 0x0000FFC0
++#define PBS_PASW_BAR_LOW_RSRVD_SHIFT 6
++/* bar low address 16 MSB bits */
++#define PBS_PASW_BAR_LOW_ADDR_HIGH_MASK 0xFFFF0000
++#define PBS_PASW_BAR_LOW_ADDR_HIGH_SHIFT 16
++
++/**** dram_0_nb_bar_low register ****/
++/* Window size = 2 ^ (15 + win_size). Zero value: disable the window. */
++#define PBS_UNIT_DRAM_0_NB_BAR_LOW_WIN_SIZE_MASK 0x0000003F
++#define PBS_UNIT_DRAM_0_NB_BAR_LOW_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_UNIT_DRAM_0_NB_BAR_LOW_RSRVD_MASK 0x0000FFC0
++#define PBS_UNIT_DRAM_0_NB_BAR_LOW_RSRVD_SHIFT 6
++/* bar low address 16 MSB bits */
++#define PBS_UNIT_DRAM_0_NB_BAR_LOW_ADDR_HIGH_MASK 0xFFFF0000
++#define PBS_UNIT_DRAM_0_NB_BAR_LOW_ADDR_HIGH_SHIFT 16
++
++/**** dram_1_nb_bar_low register ****/
++/* Window size = 2 ^ (15 + win_size). Zero value: disable the window. */
++#define PBS_UNIT_DRAM_1_NB_BAR_LOW_WIN_SIZE_MASK 0x0000003F
++#define PBS_UNIT_DRAM_1_NB_BAR_LOW_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_UNIT_DRAM_1_NB_BAR_LOW_RSRVD_MASK 0x0000FFC0
++#define PBS_UNIT_DRAM_1_NB_BAR_LOW_RSRVD_SHIFT 6
++/* bar low address 16 MSB bits */
++#define PBS_UNIT_DRAM_1_NB_BAR_LOW_ADDR_HIGH_MASK 0xFFFF0000
++#define PBS_UNIT_DRAM_1_NB_BAR_LOW_ADDR_HIGH_SHIFT 16
++
++/**** dram_2_nb_bar_low register ****/
++/* Window size = 2 ^ (15 + win_size). Zero value: disable the window. */
++#define PBS_UNIT_DRAM_2_NB_BAR_LOW_WIN_SIZE_MASK 0x0000003F
++#define PBS_UNIT_DRAM_2_NB_BAR_LOW_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_UNIT_DRAM_2_NB_BAR_LOW_RSRVD_MASK 0x0000FFC0
++#define PBS_UNIT_DRAM_2_NB_BAR_LOW_RSRVD_SHIFT 6
++/* bar low address 16 MSB bits */
++#define PBS_UNIT_DRAM_2_NB_BAR_LOW_ADDR_HIGH_MASK 0xFFFF0000
++#define PBS_UNIT_DRAM_2_NB_BAR_LOW_ADDR_HIGH_SHIFT 16
++
++/**** dram_3_nb_bar_low register ****/
++/* Window size = 2 ^ (15 + win_size). Zero value: disable the window. */
++#define PBS_UNIT_DRAM_3_NB_BAR_LOW_WIN_SIZE_MASK 0x0000003F
++#define PBS_UNIT_DRAM_3_NB_BAR_LOW_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_UNIT_DRAM_3_NB_BAR_LOW_RSRVD_MASK 0x0000FFC0
++#define PBS_UNIT_DRAM_3_NB_BAR_LOW_RSRVD_SHIFT 6
++/* bar low address 16 MSB bits */
++#define PBS_UNIT_DRAM_3_NB_BAR_LOW_ADDR_HIGH_MASK 0xFFFF0000
++#define PBS_UNIT_DRAM_3_NB_BAR_LOW_ADDR_HIGH_SHIFT 16
++
++/**** msix_nb_bar_low register ****/
++/* Window size = 2 ^ (15 + win_size). Zero value: disable the window. */
++#define PBS_UNIT_MSIX_NB_BAR_LOW_WIN_SIZE_MASK 0x0000003F
++#define PBS_UNIT_MSIX_NB_BAR_LOW_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_UNIT_MSIX_NB_BAR_LOW_RSRVD_MASK 0x0000FFC0
++#define PBS_UNIT_MSIX_NB_BAR_LOW_RSRVD_SHIFT 6
++/* bar low address 16 MSB bits */
++#define PBS_UNIT_MSIX_NB_BAR_LOW_ADDR_HIGH_MASK 0xFFFF0000
++#define PBS_UNIT_MSIX_NB_BAR_LOW_ADDR_HIGH_SHIFT 16
++
++/**** dram_0_sb_bar_low register ****/
++/* Window size = 2 ^ (15 + win_size). Zero value: disable the window. */
++#define PBS_UNIT_DRAM_0_SB_BAR_LOW_WIN_SIZE_MASK 0x0000003F
++#define PBS_UNIT_DRAM_0_SB_BAR_LOW_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_UNIT_DRAM_0_SB_BAR_LOW_RSRVD_MASK 0x0000FFC0
++#define PBS_UNIT_DRAM_0_SB_BAR_LOW_RSRVD_SHIFT 6
++/* bar low address 16 MSB bits */
++#define PBS_UNIT_DRAM_0_SB_BAR_LOW_ADDR_HIGH_MASK 0xFFFF0000
++#define PBS_UNIT_DRAM_0_SB_BAR_LOW_ADDR_HIGH_SHIFT 16
++
++/**** dram_1_sb_bar_low register ****/
++/* Window size = 2 ^ (15 + win_size). Zero value: disable the window. */
++#define PBS_UNIT_DRAM_1_SB_BAR_LOW_WIN_SIZE_MASK 0x0000003F
++#define PBS_UNIT_DRAM_1_SB_BAR_LOW_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_UNIT_DRAM_1_SB_BAR_LOW_RSRVD_MASK 0x0000FFC0
++#define PBS_UNIT_DRAM_1_SB_BAR_LOW_RSRVD_SHIFT 6
++/* bar low address 16 MSB bits */
++#define PBS_UNIT_DRAM_1_SB_BAR_LOW_ADDR_HIGH_MASK 0xFFFF0000
++#define PBS_UNIT_DRAM_1_SB_BAR_LOW_ADDR_HIGH_SHIFT 16
++
++/**** dram_2_sb_bar_low register ****/
++/* Window size = 2 ^ (15 + win_size). Zero value: disable the window. */
++#define PBS_UNIT_DRAM_2_SB_BAR_LOW_WIN_SIZE_MASK 0x0000003F
++#define PBS_UNIT_DRAM_2_SB_BAR_LOW_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_UNIT_DRAM_2_SB_BAR_LOW_RSRVD_MASK 0x0000FFC0
++#define PBS_UNIT_DRAM_2_SB_BAR_LOW_RSRVD_SHIFT 6
++/* bar low address 16 MSB bits */
++#define PBS_UNIT_DRAM_2_SB_BAR_LOW_ADDR_HIGH_MASK 0xFFFF0000
++#define PBS_UNIT_DRAM_2_SB_BAR_LOW_ADDR_HIGH_SHIFT 16
++
++/**** dram_3_sb_bar_low register ****/
++/* Window size = 2 ^ (15 + win_size). Zero value: disable the window. */
++#define PBS_UNIT_DRAM_3_SB_BAR_LOW_WIN_SIZE_MASK 0x0000003F
++#define PBS_UNIT_DRAM_3_SB_BAR_LOW_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_UNIT_DRAM_3_SB_BAR_LOW_RSRVD_MASK 0x0000FFC0
++#define PBS_UNIT_DRAM_3_SB_BAR_LOW_RSRVD_SHIFT 6
++/* bar low address 16 MSB bits */
++#define PBS_UNIT_DRAM_3_SB_BAR_LOW_ADDR_HIGH_MASK 0xFFFF0000
++#define PBS_UNIT_DRAM_3_SB_BAR_LOW_ADDR_HIGH_SHIFT 16
++
++/**** msix_sb_bar_low register ****/
++/* Window size = 2 ^ (15 + win_size). Zero value: disable the window. */
++#define PBS_UNIT_MSIX_SB_BAR_LOW_WIN_SIZE_MASK 0x0000003F
++#define PBS_UNIT_MSIX_SB_BAR_LOW_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_UNIT_MSIX_SB_BAR_LOW_RSRVD_MASK 0x0000FFC0
++#define PBS_UNIT_MSIX_SB_BAR_LOW_RSRVD_SHIFT 6
++/* bar low address 16 MSB bits */
++#define PBS_UNIT_MSIX_SB_BAR_LOW_ADDR_HIGH_MASK 0xFFFF0000
++#define PBS_UNIT_MSIX_SB_BAR_LOW_ADDR_HIGH_SHIFT 16
++
++/**** pcie_mem0_bar_low register ****/
++/* Window size = 2 ^ (15 + win_size). Zero value: disable the window. */
++#define PBS_UNIT_PCIE_MEM0_BAR_LOW_WIN_SIZE_MASK 0x0000003F
++#define PBS_UNIT_PCIE_MEM0_BAR_LOW_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_UNIT_PCIE_MEM0_BAR_LOW_RSRVD_MASK 0x0000FFC0
++#define PBS_UNIT_PCIE_MEM0_BAR_LOW_RSRVD_SHIFT 6
++/* bar low address 16 MSB bits */
++#define PBS_UNIT_PCIE_MEM0_BAR_LOW_ADDR_HIGH_MASK 0xFFFF0000
++#define PBS_UNIT_PCIE_MEM0_BAR_LOW_ADDR_HIGH_SHIFT 16
++
++/**** pcie_mem1_bar_low register ****/
++/* Window size = 2 ^ (15 + win_size). Zero value: disable the window. */
++#define PBS_UNIT_PCIE_MEM1_BAR_LOW_WIN_SIZE_MASK 0x0000003F
++#define PBS_UNIT_PCIE_MEM1_BAR_LOW_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_UNIT_PCIE_MEM1_BAR_LOW_RSRVD_MASK 0x0000FFC0
++#define PBS_UNIT_PCIE_MEM1_BAR_LOW_RSRVD_SHIFT 6
++/* bar low address 16 MSB bits */
++#define PBS_UNIT_PCIE_MEM1_BAR_LOW_ADDR_HIGH_MASK 0xFFFF0000
++#define PBS_UNIT_PCIE_MEM1_BAR_LOW_ADDR_HIGH_SHIFT 16
++
++/**** pcie_mem2_bar_low register ****/
++/* Window size = 2 ^ (15 + win_size). Zero value: disable the window. */
++#define PBS_UNIT_PCIE_MEM2_BAR_LOW_WIN_SIZE_MASK 0x0000003F
++#define PBS_UNIT_PCIE_MEM2_BAR_LOW_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_UNIT_PCIE_MEM2_BAR_LOW_RSRVD_MASK 0x0000FFC0
++#define PBS_UNIT_PCIE_MEM2_BAR_LOW_RSRVD_SHIFT 6
++/* bar low address 16 MSB bits */
++#define PBS_UNIT_PCIE_MEM2_BAR_LOW_ADDR_HIGH_MASK 0xFFFF0000
++#define PBS_UNIT_PCIE_MEM2_BAR_LOW_ADDR_HIGH_SHIFT 16
++
++/**** pcie_ext_ecam0_bar_low register ****/
++/* Window size = 2 ^ (15 + win_size). Zero value: disable the window. */
++#define PBS_UNIT_PCIE_EXT_ECAM0_BAR_LOW_WIN_SIZE_MASK 0x0000003F
++#define PBS_UNIT_PCIE_EXT_ECAM0_BAR_LOW_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_UNIT_PCIE_EXT_ECAM0_BAR_LOW_RSRVD_MASK 0x0000FFC0
++#define PBS_UNIT_PCIE_EXT_ECAM0_BAR_LOW_RSRVD_SHIFT 6
++/* bar low address 16 MSB bits */
++#define PBS_UNIT_PCIE_EXT_ECAM0_BAR_LOW_ADDR_HIGH_MASK 0xFFFF0000
++#define PBS_UNIT_PCIE_EXT_ECAM0_BAR_LOW_ADDR_HIGH_SHIFT 16
++
++/**** pcie_ext_ecam1_bar_low register ****/
++/* Window size = 2 ^ (15 + win_size). Zero value: disable the window. */
++#define PBS_UNIT_PCIE_EXT_ECAM1_BAR_LOW_WIN_SIZE_MASK 0x0000003F
++#define PBS_UNIT_PCIE_EXT_ECAM1_BAR_LOW_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_UNIT_PCIE_EXT_ECAM1_BAR_LOW_RSRVD_MASK 0x0000FFC0
++#define PBS_UNIT_PCIE_EXT_ECAM1_BAR_LOW_RSRVD_SHIFT 6
++/* bar low address 16 MSB bits */
++#define PBS_UNIT_PCIE_EXT_ECAM1_BAR_LOW_ADDR_HIGH_MASK 0xFFFF0000
++#define PBS_UNIT_PCIE_EXT_ECAM1_BAR_LOW_ADDR_HIGH_SHIFT 16
++
++/**** pcie_ext_ecam2_bar_low register ****/
++/* Window size = 2 ^ (15 + win_size). Zero value: disable the window. */
++#define PBS_UNIT_PCIE_EXT_ECAM2_BAR_LOW_WIN_SIZE_MASK 0x0000003F
++#define PBS_UNIT_PCIE_EXT_ECAM2_BAR_LOW_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_UNIT_PCIE_EXT_ECAM2_BAR_LOW_RSRVD_MASK 0x0000FFC0
++#define PBS_UNIT_PCIE_EXT_ECAM2_BAR_LOW_RSRVD_SHIFT 6
++/* bar low address 16 MSB bits */
++#define PBS_UNIT_PCIE_EXT_ECAM2_BAR_LOW_ADDR_HIGH_MASK 0xFFFF0000
++#define PBS_UNIT_PCIE_EXT_ECAM2_BAR_LOW_ADDR_HIGH_SHIFT 16
++
++/**** pbs_nor_bar_low register ****/
++/* Window size = 2 ^ (15 + win_size). Zero value: disable the window. */
++#define PBS_UNIT_PBS_NOR_BAR_LOW_WIN_SIZE_MASK 0x0000003F
++#define PBS_UNIT_PBS_NOR_BAR_LOW_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_UNIT_PBS_NOR_BAR_LOW_RSRVD_MASK 0x0000FFC0
++#define PBS_UNIT_PBS_NOR_BAR_LOW_RSRVD_SHIFT 6
++/* bar low address 16 MSB bits */
++#define PBS_UNIT_PBS_NOR_BAR_LOW_ADDR_HIGH_MASK 0xFFFF0000
++#define PBS_UNIT_PBS_NOR_BAR_LOW_ADDR_HIGH_SHIFT 16
++
++/**** pbs_spi_bar_low register ****/
++/* Window size = 2 ^ (15 + win_size). Zero value: disable the window. */
++#define PBS_UNIT_PBS_SPI_BAR_LOW_WIN_SIZE_MASK 0x0000003F
++#define PBS_UNIT_PBS_SPI_BAR_LOW_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_UNIT_PBS_SPI_BAR_LOW_RSRVD_MASK 0x0000FFC0
++#define PBS_UNIT_PBS_SPI_BAR_LOW_RSRVD_SHIFT 6
++/* bar low address 16 MSB bits */
++#define PBS_UNIT_PBS_SPI_BAR_LOW_ADDR_HIGH_MASK 0xFFFF0000
++#define PBS_UNIT_PBS_SPI_BAR_LOW_ADDR_HIGH_SHIFT 16
++
++/**** pbs_nand_bar_low register ****/
++/* Window size = 2 ^ (15 + win_size). Zero value: disable the window. */
++#define PBS_UNIT_PBS_NAND_BAR_LOW_WIN_SIZE_MASK 0x0000003F
++#define PBS_UNIT_PBS_NAND_BAR_LOW_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_UNIT_PBS_NAND_BAR_LOW_RSRVD_MASK 0x0000FFC0
++#define PBS_UNIT_PBS_NAND_BAR_LOW_RSRVD_SHIFT 6
++/* bar low address 16 MSB bits */
++#define PBS_UNIT_PBS_NAND_BAR_LOW_ADDR_HIGH_MASK 0xFFFF0000
++#define PBS_UNIT_PBS_NAND_BAR_LOW_ADDR_HIGH_SHIFT 16
++
++/**** pbs_int_mem_bar_low register ****/
++/* Window size = 2 ^ (15 + win_size). Zero value: disable the window. */
++#define PBS_UNIT_PBS_INT_MEM_BAR_LOW_WIN_SIZE_MASK 0x0000003F
++#define PBS_UNIT_PBS_INT_MEM_BAR_LOW_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_UNIT_PBS_INT_MEM_BAR_LOW_RSRVD_MASK 0x0000FFC0
++#define PBS_UNIT_PBS_INT_MEM_BAR_LOW_RSRVD_SHIFT 6
++/* bar low address 16 MSB bits */
++#define PBS_UNIT_PBS_INT_MEM_BAR_LOW_ADDR_HIGH_MASK 0xFFFF0000
++#define PBS_UNIT_PBS_INT_MEM_BAR_LOW_ADDR_HIGH_SHIFT 16
++
++/**** pbs_boot_bar_low register ****/
++/* Window size = 2 ^ (15 + win_size). Zero value: disable the window. */
++#define PBS_UNIT_PBS_BOOT_BAR_LOW_WIN_SIZE_MASK 0x0000003F
++#define PBS_UNIT_PBS_BOOT_BAR_LOW_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_UNIT_PBS_BOOT_BAR_LOW_RSRVD_MASK 0x0000FFC0
++#define PBS_UNIT_PBS_BOOT_BAR_LOW_RSRVD_SHIFT 6
++/* bar low address 16 MSB bits */
++#define PBS_UNIT_PBS_BOOT_BAR_LOW_ADDR_HIGH_MASK 0xFFFF0000
++#define PBS_UNIT_PBS_BOOT_BAR_LOW_ADDR_HIGH_SHIFT 16
++
++/**** nb_int_bar_low register ****/
++/* Window size = 2 ^ (15 + win_size). Zero value: disable the window. */
++#define PBS_UNIT_NB_INT_BAR_LOW_WIN_SIZE_MASK 0x0000003F
++#define PBS_UNIT_NB_INT_BAR_LOW_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_UNIT_NB_INT_BAR_LOW_RSRVD_MASK 0x0000FFC0
++#define PBS_UNIT_NB_INT_BAR_LOW_RSRVD_SHIFT 6
++/* bar low address 16 MSB bits */
++#define PBS_UNIT_NB_INT_BAR_LOW_ADDR_HIGH_MASK 0xFFFF0000
++#define PBS_UNIT_NB_INT_BAR_LOW_ADDR_HIGH_SHIFT 16
++
++/**** nb_stm_bar_low register ****/
++/* Window size = 2 ^ (15 + win_size). Zero value: disable the window. */
++#define PBS_UNIT_NB_STM_BAR_LOW_WIN_SIZE_MASK 0x0000003F
++#define PBS_UNIT_NB_STM_BAR_LOW_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_UNIT_NB_STM_BAR_LOW_RSRVD_MASK 0x0000FFC0
++#define PBS_UNIT_NB_STM_BAR_LOW_RSRVD_SHIFT 6
++/* bar low address 16 MSB bits */
++#define PBS_UNIT_NB_STM_BAR_LOW_ADDR_HIGH_MASK 0xFFFF0000
++#define PBS_UNIT_NB_STM_BAR_LOW_ADDR_HIGH_SHIFT 16
++
++/**** pcie_ecam_int_bar_low register ****/
++/* Window size = 2 ^ (15 + win_size). Zero value: disable the window. */
++#define PBS_UNIT_PCIE_ECAM_INT_BAR_LOW_WIN_SIZE_MASK 0x0000003F
++#define PBS_UNIT_PCIE_ECAM_INT_BAR_LOW_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_UNIT_PCIE_ECAM_INT_BAR_LOW_RSRVD_MASK 0x0000FFC0
++#define PBS_UNIT_PCIE_ECAM_INT_BAR_LOW_RSRVD_SHIFT 6
++/* bar low address 16 MSB bits */
++#define PBS_UNIT_PCIE_ECAM_INT_BAR_LOW_ADDR_HIGH_MASK 0xFFFF0000
++#define PBS_UNIT_PCIE_ECAM_INT_BAR_LOW_ADDR_HIGH_SHIFT 16
++
++/**** pcie_mem_int_bar_low register ****/
++/* Window size = 2 ^ (15 + win_size). Zero value: disable the window. */
++#define PBS_UNIT_PCIE_MEM_INT_BAR_LOW_WIN_SIZE_MASK 0x0000003F
++#define PBS_UNIT_PCIE_MEM_INT_BAR_LOW_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_UNIT_PCIE_MEM_INT_BAR_LOW_RSRVD_MASK 0x0000FFC0
++#define PBS_UNIT_PCIE_MEM_INT_BAR_LOW_RSRVD_SHIFT 6
++/* bar low address 16 MSB bits */
++#define PBS_UNIT_PCIE_MEM_INT_BAR_LOW_ADDR_HIGH_MASK 0xFFFF0000
++#define PBS_UNIT_PCIE_MEM_INT_BAR_LOW_ADDR_HIGH_SHIFT 16
++
++/**** winit_cntl register ****/
++/* When set, enables access to winit regs, in normal mode. */
++#define PBS_UNIT_WINIT_CNTL_ENABLE_WINIT_REGS_ACCESS (1 << 0)
++/* Reserved */
++#define PBS_UNIT_WINIT_CNTL_RSRVD_MASK   0xFFFFFFFE
++#define PBS_UNIT_WINIT_CNTL_RSRVD_SHIFT  1
++
++/**** latch_bars register ****/
++/*
++ * Software clears this bit before any bar update, and set it after all bars
++ * updated.
++ */
++#define PBS_UNIT_LATCH_BARS_ENABLE       (1 << 0)
++/* Reserved */
++#define PBS_UNIT_LATCH_BARS_RSRVD_MASK   0xFFFFFFFE
++#define PBS_UNIT_LATCH_BARS_RSRVD_SHIFT  1
++
++/**** pcie_conf_0 register ****/
++/* NOT_use, config internal inside each PCIe core */
++#define PBS_UNIT_PCIE_CONF_0_DEVS_TYPE_MASK 0x00000FFF
++#define PBS_UNIT_PCIE_CONF_0_DEVS_TYPE_SHIFT 0
++/* sys_aux_det value */
++#define PBS_UNIT_PCIE_CONF_0_SYS_AUX_PWR_DET_VEC_MASK 0x00007000
++#define PBS_UNIT_PCIE_CONF_0_SYS_AUX_PWR_DET_VEC_SHIFT 12
++/* Reserved */
++#define PBS_UNIT_PCIE_CONF_0_RSRVD_MASK  0xFFFF8000
++#define PBS_UNIT_PCIE_CONF_0_RSRVD_SHIFT 15
++
++/**** pcie_conf_1 register ****/
++/*
++ * Which PCIe exists? The PCIe device is under reset until the corresponding bit
++ * is set.
++ */
++#define PBS_UNIT_PCIE_CONF_1_PCIE_EXIST_MASK 0x0000003F
++#define PBS_UNIT_PCIE_CONF_1_PCIE_EXIST_SHIFT 0
++/* Reserved */
++#define PBS_UNIT_PCIE_CONF_1_RSRVD_MASK  0xFFFFFFC0
++#define PBS_UNIT_PCIE_CONF_1_RSRVD_SHIFT 6
++
++/**** serdes_mux_pipe register ****/
++/* SerDes one hot mux control.  For details see datasheet.  */
++#define PBS_UNIT_SERDES_MUX_PIPE_SELECT_OH_SERDES_2_MASK 0x00000007
++#define PBS_UNIT_SERDES_MUX_PIPE_SELECT_OH_SERDES_2_SHIFT 0
++/* Reserved */
++#define PBS_UNIT_SERDES_MUX_PIPE_RSRVD_3 (1 << 3)
++/* SerDes one hot mux control.  For details see datasheet.  */
++#define PBS_UNIT_SERDES_MUX_PIPE_SELECT_OH_SERDES_3_MASK 0x00000070
++#define PBS_UNIT_SERDES_MUX_PIPE_SELECT_OH_SERDES_3_SHIFT 4
++/* Reserved */
++#define PBS_UNIT_SERDES_MUX_PIPE_RSRVD_7 (1 << 7)
++/* SerDes one hot mux control.  For details see datasheet.  */
++#define PBS_UNIT_SERDES_MUX_PIPE_SELECT_OH_PCI_B_0_MASK 0x00000300
++#define PBS_UNIT_SERDES_MUX_PIPE_SELECT_OH_PCI_B_0_SHIFT 8
++/* SerDes one hot mux control.  For details see datasheet.  */
++#define PBS_UNIT_SERDES_MUX_PIPE_SELECT_OH_PCI_B_1_MASK 0x00000C00
++#define PBS_UNIT_SERDES_MUX_PIPE_SELECT_OH_PCI_B_1_SHIFT 10
++/* SerDes one hot mux control.  For details see datasheet.  */
++#define PBS_UNIT_SERDES_MUX_PIPE_SELECT_OH_PCI_C_0_MASK 0x00003000
++#define PBS_UNIT_SERDES_MUX_PIPE_SELECT_OH_PCI_C_0_SHIFT 12
++/* SerDes one hot mux control.  For details see datasheet.  */
++#define PBS_UNIT_SERDES_MUX_PIPE_SELECT_OH_PCI_C_1_MASK 0x0000C000
++#define PBS_UNIT_SERDES_MUX_PIPE_SELECT_OH_PCI_C_1_SHIFT 14
++/* SerDes one hot mux control.  For details see datasheet.  */
++#define PBS_UNIT_SERDES_MUX_PIPE_SELECT_OH_USB_A_0_MASK 0x00030000
++#define PBS_UNIT_SERDES_MUX_PIPE_SELECT_OH_USB_A_0_SHIFT 16
++/* SerDes one hot mux control.  For details see datasheet.  */
++#define PBS_UNIT_SERDES_MUX_PIPE_SELECT_OH_USB_B_0_MASK 0x000C0000
++#define PBS_UNIT_SERDES_MUX_PIPE_SELECT_OH_USB_B_0_SHIFT 18
++/* SerDes one hot mux control.  For details see datasheet.  */
++#define PBS_UNIT_SERDES_MUX_PIPE_SELECT_OH_CLKI_SER_2_MASK 0x00300000
++#define PBS_UNIT_SERDES_MUX_PIPE_SELECT_OH_CLKI_SER_2_SHIFT 20
++/* Reserved */
++#define PBS_UNIT_SERDES_MUX_PIPE_RSRVD_23_22_MASK 0x00C00000
++#define PBS_UNIT_SERDES_MUX_PIPE_RSRVD_23_22_SHIFT 22
++/* SerDes one hot mux control.  For details see datasheet.  */
++#define PBS_UNIT_SERDES_MUX_PIPE_SELECT_OH_CLKI_SER_3_MASK 0x07000000
++#define PBS_UNIT_SERDES_MUX_PIPE_SELECT_OH_CLKI_SER_3_SHIFT 24
++/* Reserved */
++#define PBS_UNIT_SERDES_MUX_PIPE_RSRVD_MASK 0xF8000000
++#define PBS_UNIT_SERDES_MUX_PIPE_RSRVD_SHIFT 27
++
++/*
++ * 2'b01 - select pcie_b[0]
++ * 2'b10 - select pcie_a[2]
++ */
++#define PBS_UNIT_SERDES_MUX_PIPE_ALPINE_V2_SELECT_OH_SERDES_2_MASK 0x00000003
++#define PBS_UNIT_SERDES_MUX_PIPE_ALPINE_V2_SELECT_OH_SERDES_2_SHIFT 0
++/*
++ * 2'b01 - select pcie_b[1]
++ * 2'b10 - select pcie_a[3]
++ */
++#define PBS_UNIT_SERDES_MUX_PIPE_ALPINE_V2_SELECT_OH_SERDES_3_MASK 0x00000030
++#define PBS_UNIT_SERDES_MUX_PIPE_ALPINE_V2_SELECT_OH_SERDES_3_SHIFT 4
++/*
++ * 2'b01 - select pcie_b[0]
++ * 2'b10 - select pcie_a[4]
++ */
++#define PBS_UNIT_SERDES_MUX_PIPE_ALPINE_V2_SELECT_OH_SERDES_4_MASK 0x00000300
++#define PBS_UNIT_SERDES_MUX_PIPE_ALPINE_V2_SELECT_OH_SERDES_4_SHIFT 8
++/*
++ * 2'b01 - select pcie_b[1]
++ * 2'b10 - select pcie_a[5]
++ */
++#define PBS_UNIT_SERDES_MUX_PIPE_ALPINE_V2_SELECT_OH_SERDES_5_MASK 0x00003000
++#define PBS_UNIT_SERDES_MUX_PIPE_ALPINE_V2_SELECT_OH_SERDES_5_SHIFT 12
++/*
++ * 2'b01 - select pcie_b[2]
++ * 2'b10 - select pcie_a[6]
++ */
++#define PBS_UNIT_SERDES_MUX_PIPE_ALPINE_V2_SELECT_OH_SERDES_6_MASK 0x00030000
++#define PBS_UNIT_SERDES_MUX_PIPE_ALPINE_V2_SELECT_OH_SERDES_6_SHIFT 16
++/*
++ * 2'b01 - select pcie_b[3]
++ * 2'b10 - select pcie_a[7]
++ */
++#define PBS_UNIT_SERDES_MUX_PIPE_ALPINE_V2_SELECT_OH_SERDES_7_MASK 0x00300000
++#define PBS_UNIT_SERDES_MUX_PIPE_ALPINE_V2_SELECT_OH_SERDES_7_SHIFT 20
++/*
++ * 2'b01 - select pcie_d[0]
++ * 2'b10 - select pcie_c[2]
++ */
++#define PBS_UNIT_SERDES_MUX_PIPE_ALPINE_V2_SELECT_OH_SERDES_10_MASK 0x03000000
++#define PBS_UNIT_SERDES_MUX_PIPE_ALPINE_V2_SELECT_OH_SERDES_10_SHIFT 24
++/*
++ * 2'b01 - select pcie_d[1]
++ * 2'b10 - select pcie_c[3]
++ */
++#define PBS_UNIT_SERDES_MUX_PIPE_ALPINE_V2_SELECT_OH_SERDES_11_MASK 0x30000000
++#define PBS_UNIT_SERDES_MUX_PIPE_ALPINE_V2_SELECT_OH_SERDES_11_SHIFT 28
++
++/**** dma_io_master_map register ****/
++/*
++ * [0]: When set, maps all the crypto_0  transactions to the NB/DRAM, regardless of the window hit.
++ * [1]: When set, maps all the crypto_1  transactions to the NB/DRAM, regardless of the window hit.
++ * [2]: When set, maps all the eth_0 transactions to the NB/DRAM, regardless of the window hit.
++ * [3]: When set, maps all the eth_1 transactions to the NB/DRAM, regardless of the window hit.
++ * [4]: When set, maps all the eth_2 transaction to the NB/DRAM, regardless of the window hit.
++ * [5]: When set, maps all the eth_3 transaction to the NB/DRAM, regardless of the window hit.
++ * [6]: When set, maps all the sata_0 transactions to the NB/DRAM, regardless of the window hit.
++ * [7]: When set, maps all the sata_1 transactions to the NB/DRAM, regardless of the window hit.
++ * [8]: When set, maps all the pcie_0 master  transactions to the NB/DRAM, regardless of the window
++ * hit.
++ * [9]: When set, maps all the pcie_1 master  transactions to the NB/DRAM, regardless of the window
++ * hit.
++ * [10]: When set, maps all the pcie_2 master  transactions to the NB/DRAM, regardless of the window
++ * hit.
++ * [11]: When set, maps all the pcie_3 master  transactions to the NB/DRAM, regardless of the window
++ * hit.
++ * [12]: When set, maps all the SPI debug port  transactions to the NB/DRAM, regardless of the
++ * window hit.
++ * [13]: When set, maps all the CPU debug port  transactions to the NB/DRAM, regardless of the
++ * window hit.
++ * [15:14] - Reserved
++ */
++#define PBS_UNIT_DMA_IO_MASTER_MAP_CNTL_MASK 0x0000FFFF
++#define PBS_UNIT_DMA_IO_MASTER_MAP_CNTL_SHIFT 0
++/*
++ * [0]: When set, if crypto_0  transaction doesn't hit any window, transaction is sent to NB/DRAM
++ * (otherwise to ERROR)
++ * [1]: When set, if crypto_1  transaction doesn't hit any window, transaction is sent to NB/DRAM
++ * (otherwise to ERROR)
++ * [2]: When set, if eth_0  transaction doesn't hit any window, transaction is sent to NB/DRAM
++ * (otherwise to ERROR)
++ * [3]: When set, if eth_1  transaction doesn't hit any window, transaction is sent to NB/DRAM
++ * (otherwise to ERROR)
++ * [4]: When set, if eth_2  transaction doesn't hit any window, transaction is sent to NB/DRAM
++ * (otherwise to ERROR)
++ * [5]: When set, if eth_3  transaction doesn't hit any window, transaction is sent to NB/DRAM
++ * (otherwise to ERROR)
++ * [6]: When set, if sata_0  transaction doesn't hit any window, transaction is sent to NB/DRAM
++ * (otherwise to ERROR)
++ * [7]: When set, if sata_1  transaction doesn't hit any window, transaction is sent to NB/DRAM
++ * (otherwise to ERROR)
++ * [8]: When set, if pcie_0  transaction doesn't hit any window, transaction is sent to NB/DRAM
++ * (otherwise to ERROR)
++ * [9]: When set, if pcie_1  transaction doesn't hit any window, transaction is sent to NB/DRAM
++ * (otherwise to ERROR)
++ * [10]: When set, if pcie_2  transaction doesn't hit any window, transaction is sent to NB/DRAM
++ * (otherwise to ERROR)
++ * [11]: When set, if pcie_3  transaction doesn't hit any window, transaction is sent to NB/DRAM
++ * (otherwise to ERROR)
++ * [12]: When set, if SPI_DEBUG transaction doesn't hit any window, transaction is sent to NB/DRAM
++ * (otherwise to ERROR)
++ * [13]: When set, if CPU_DEBUG transaction doesn't hit any window, transaction is sent to NB/DRAM
++ * (otherwise to ERROR)
++ * [15:14] - Reserved
++ */
++#define PBS_UNIT_DMA_IO_MASTER_MAP_DFLT_SLV_MASK 0xFFFF0000
++#define PBS_UNIT_DMA_IO_MASTER_MAP_DFLT_SLV_SHIFT 16
++
++/**** i2c_pld_status_high register ****/
++/* I2C pre-load status  */
++#define PBS_UNIT_I2C_PLD_STATUS_HIGH_STATUS_MASK 0x000000FF
++#define PBS_UNIT_I2C_PLD_STATUS_HIGH_STATUS_SHIFT 0
++
++/**** spi_dbg_status_high register ****/
++/* SPI DBG load status */
++#define PBS_UNIT_SPI_DBG_STATUS_HIGH_STATUS_MASK 0x000000FF
++#define PBS_UNIT_SPI_DBG_STATUS_HIGH_STATUS_SHIFT 0
++
++/**** spi_mst_status_high register ****/
++/* SP IMST load status */
++#define PBS_UNIT_SPI_MST_STATUS_HIGH_STATUS_MASK 0x000000FF
++#define PBS_UNIT_SPI_MST_STATUS_HIGH_STATUS_SHIFT 0
++
++/**** mem_pbs_parity_err_high register ****/
++/* Address latch in the case of a parity error */
++#define PBS_UNIT_MEM_PBS_PARITY_ERR_HIGH_ADDR_MASK 0x000000FF
++#define PBS_UNIT_MEM_PBS_PARITY_ERR_HIGH_ADDR_SHIFT 0
++
++/**** cfg_axi_conf_0 register ****/
++/* Sets the AXI field in the I2C preloader  interface. */
++#define PBS_UNIT_CFG_AXI_CONF_0_DBG_RD_ID_MASK 0x0000007F
++#define PBS_UNIT_CFG_AXI_CONF_0_DBG_RD_ID_SHIFT 0
++/* Sets the AXI field in the I2C preloader  interface. */
++#define PBS_UNIT_CFG_AXI_CONF_0_DBG_WR_ID_MASK 0x00003F80
++#define PBS_UNIT_CFG_AXI_CONF_0_DBG_WR_ID_SHIFT 7
++/* Sets the AXI field in the I2C preloader  interface. */
++#define PBS_UNIT_CFG_AXI_CONF_0_PLD_WR_ID_MASK 0x001FC000
++#define PBS_UNIT_CFG_AXI_CONF_0_PLD_WR_ID_SHIFT 14
++/* Sets the AXI field in the SPI debug interface. */
++#define PBS_UNIT_CFG_AXI_CONF_0_DBG_AWCACHE_MASK 0x01E00000
++#define PBS_UNIT_CFG_AXI_CONF_0_DBG_AWCACHE_SHIFT 21
++/* Sets the AXI field in the SPI debug interface. */
++#define PBS_UNIT_CFG_AXI_CONF_0_DBG_ARCACHE_MASK 0x1E000000
++#define PBS_UNIT_CFG_AXI_CONF_0_DBG_ARCACHE_SHIFT 25
++/* Sets the AXI field in the SPI debug interface. */
++#define PBS_UNIT_CFG_AXI_CONF_0_DBG_AXPROT_MASK 0xE0000000
++#define PBS_UNIT_CFG_AXI_CONF_0_DBG_AXPROT_SHIFT 29
++
++/**** cfg_axi_conf_1 register ****/
++/* Sets the AXI field in the SPI debug interface. */
++#define PBS_UNIT_CFG_AXI_CONF_1_DBG_ARUSER_MASK 0x03FFFFFF
++#define PBS_UNIT_CFG_AXI_CONF_1_DBG_ARUSER_SHIFT 0
++/* Sets the AXI field in the SPI debug interface. */
++#define PBS_UNIT_CFG_AXI_CONF_1_DBG_ARQOS_MASK 0x3C000000
++#define PBS_UNIT_CFG_AXI_CONF_1_DBG_ARQOS_SHIFT 26
++
++/**** cfg_axi_conf_2 register ****/
++/* Sets the AXI field in the SPI debug interface. */
++#define PBS_UNIT_CFG_AXI_CONF_2_DBG_AWUSER_MASK 0x03FFFFFF
++#define PBS_UNIT_CFG_AXI_CONF_2_DBG_AWUSER_SHIFT 0
++/* Sets the AXI field in the SPI debug interface. */
++#define PBS_UNIT_CFG_AXI_CONF_2_DBG_AWQOS_MASK 0x3C000000
++#define PBS_UNIT_CFG_AXI_CONF_2_DBG_AWQOS_SHIFT 26
++
++/**** cfg_axi_conf_3 register ****/
++#define PBS_UNIT_CFG_AXI_CONF_3_TIMEOUT_LOW_MASK	0xFFFF
++#define PBS_UNIT_CFG_AXI_CONF_3_TIMEOUT_LOW_SHIFT	0
++#define PBS_UNIT_CFG_AXI_CONF_3_TIMEOUT_HI_MASK		0xFF0000
++#define PBS_UNIT_CFG_AXI_CONF_3_TIMEOUT_HI_SHIFT	16
++#define PBS_UNIT_CFG_AXI_CONF_3_TIMEOUT_SPI_HI_MASK	0xFF000000
++#define PBS_UNIT_CFG_AXI_CONF_3_TIMEOUT_SPI_HI_SHIFT	24
++
++/**** spi_mst_conf_0 register ****/
++/*
++ * Sets the SPI master Configuration. For details see the SPI section in the
++ * documentation.
++ */
++#define PBS_UNIT_SPI_MST_CONF_0_CFG_SPI_MST_SRL (1 << 0)
++/*
++ * Sets the SPI master Configuration. For details see the SPI section in the
++ * documentation.
++ */
++#define PBS_UNIT_SPI_MST_CONF_0_CFG_SPI_MST_SCPOL (1 << 1)
++/*
++ * Sets the SPI master Configuration. For details see the SPI section in the
++ * documentation.
++ */
++#define PBS_UNIT_SPI_MST_CONF_0_CFG_SPI_MST_SCPH (1 << 2)
++/*
++ * Set the SPI master configuration. For details see the SPI section in the
++ * documentation.
++ */
++#define PBS_UNIT_SPI_MST_CONF_0_CFG_SPI_MST_SER_MASK 0x00000078
++#define PBS_UNIT_SPI_MST_CONF_0_CFG_SPI_MST_SER_SHIFT 3
++/*
++ * Set the SPI master configuration. For details see the SPI section in the
++ * documentation.
++ */
++#define PBS_UNIT_SPI_MST_CONF_0_CFG_SPI_MST_BAUD_MASK 0x007FFF80
++#define PBS_UNIT_SPI_MST_CONF_0_CFG_SPI_MST_BAUD_SHIFT 7
++/*
++ * Sets the SPI master configuration. For details see the SPI section in the
++ * documentation.
++ */
++#define PBS_UNIT_SPI_MST_CONF_0_CFG_SPI_MST_RD_CMD_MASK 0x7F800000
++#define PBS_UNIT_SPI_MST_CONF_0_CFG_SPI_MST_RD_CMD_SHIFT 23
++
++/**** spi_mst_conf_1 register ****/
++/*
++ * Sets the SPI master Configuration. For details see the SPI section in the
++ * documentation.
++ */
++#define PBS_UNIT_SPI_MST_CONF_1_CFG_SPI_MST_WR_CMD_MASK 0x000000FF
++#define PBS_UNIT_SPI_MST_CONF_1_CFG_SPI_MST_WR_CMD_SHIFT 0
++/*
++ * Sets the SPI master Configuration. For details see the SPI section in the
++ * documentation.
++ */
++#define PBS_UNIT_SPI_MST_CONF_1_CFG_SPI_MST_ADDR_BYTES_NUM_MASK 0x00000700
++#define PBS_UNIT_SPI_MST_CONF_1_CFG_SPI_MST_ADDR_BYTES_NUM_SHIFT 8
++/*
++ * Sets the SPI master Configuration. For details see the SPI section in the
++ * documentation.
++ */
++#define PBS_UNIT_SPI_MST_CONF_1_CFG_SPI_MST_TMODE_MASK 0x00001800
++#define PBS_UNIT_SPI_MST_CONF_1_CFG_SPI_MST_TMODE_SHIFT 11
++/*
++ * Sets the SPI master Configuration. For details see the SPI section in the
++ * documentation.
++ */
++#define PBS_UNIT_SPI_MST_CONF_1_CFG_SPI_MST_FAST_RD (1 << 13)
++
++/**** spi_slv_conf_0 register ****/
++/*
++ * Sets the SPI slave configuration. For details see the SPI section in the
++ * documentation.
++ */
++#define PBS_UNIT_SPI_SLV_CONF_0_CFG_SPI_SLV_BAUD_MASK 0x0000FFFF
++#define PBS_UNIT_SPI_SLV_CONF_0_CFG_SPI_SLV_BAUD_SHIFT 0
++/* Value. The reset value is according to bootstrap. */
++#define PBS_UNIT_SPI_SLV_CONF_0_CFG_SPI_SLV_SCPOL (1 << 16)
++/* Value. The reset value is according to bootstrap. */
++#define PBS_UNIT_SPI_SLV_CONF_0_CFG_SPI_SLV_SCPH (1 << 17)
++/*
++ * Sets the SPI slave configuration. For details see the SPI section in the
++ * documentation.
++ */
++#define PBS_UNIT_SPI_SLV_CONF_0_CFG_SPI_SLV_SER_MASK 0x03FC0000
++#define PBS_UNIT_SPI_SLV_CONF_0_CFG_SPI_SLV_SER_SHIFT 18
++/*
++ * Sets the SPI slave configuration. For details see the SPI section in the
++ * documentation.
++ */
++#define PBS_UNIT_SPI_SLV_CONF_0_CFG_SPI_SLV_SRL (1 << 26)
++/*
++ * Sets the SPI slave configuration. For details see the SPI section in the
++ * documentation.
++ */
++#define PBS_UNIT_SPI_SLV_CONF_0_CFG_SPI_SLV_TMODE_MASK 0x18000000
++#define PBS_UNIT_SPI_SLV_CONF_0_CFG_SPI_SLV_TMODE_SHIFT 27
++
++/**** apb_mem_conf_int register ****/
++/* Value-- internal */
++#define PBS_UNIT_APB_MEM_CONF_INT_CFG_PBS_WRR_CNT_MASK 0x00000007
++#define PBS_UNIT_APB_MEM_CONF_INT_CFG_PBS_WRR_CNT_SHIFT 0
++/* Value-- internal */
++#define PBS_UNIT_APB_MEM_CONF_INT_CFG_I2C_PLD_APB_MIX_ARB (1 << 3)
++/* Value-- internal */
++#define PBS_UNIT_APB_MEM_CONF_INT_CFG_SPI_DBG_APB_MIX_ARB (1 << 4)
++/* Value-- internal */
++#define PBS_UNIT_APB_MEM_CONF_INT_CFG_SPI_MST_APB_MIX_ARB (1 << 5)
++/* Value-- internal */
++#define PBS_UNIT_APB_MEM_CONF_INT_CFG_I2C_PLD_CLEAR_FSM (1 << 6)
++/* Value-- internal */
++#define PBS_UNIT_APB_MEM_CONF_INT_CFG_SPI_DBG_CLEAR_FSM (1 << 7)
++/* Value-- internal */
++#define PBS_UNIT_APB_MEM_CONF_INT_CFG_SPI_MST_CLEAR_FSM (1 << 8)
++/* Value-- internal */
++#define PBS_UNIT_APB_MEM_CONF_INT_CFG_PBS_AXI_FSM_CLEAR (1 << 9)
++/* Value-- internal */
++#define PBS_UNIT_APB_MEM_CONF_INT_CFG_PBS_AXI_FIFOS_CLEAR (1 << 10)
++/* Enables parity protection on the integrated SRAM. */
++#define PBS_UNIT_APB_MEM_CONF_INT_CFG_BOOTROM_PARITY_EN (1 << 11)
++/*
++ * When set, reports a slave error whenthe slave returns an AXI slave error, for
++ * configuration access to the internal configuration space.
++ */
++#define PBS_UNIT_APB_MEM_CONF_INT_CFG_RD_SLV_ERR_EN (1 << 12)
++/*
++ * When set, reports a decode error when timeout has occurred for configuration
++ * access to the internal configuration space.
++ */
++#define PBS_UNIT_APB_MEM_CONF_INT_CFG_RD_DEC_ERR_EN (1 << 13)
++/*
++ * When set, reports a slave error, when the slave returns an AXI slave error,
++ * for configuration access to the internal configuration space.
++ */
++#define PBS_UNIT_APB_MEM_CONF_INT_CFG_WR_SLV_ERR_EN (1 << 14)
++/*
++ * When set, reports a decode error when timeout has occurred for configuration
++ * access to the internal configuration space.
++ */
++#define PBS_UNIT_APB_MEM_CONF_INT_CFG_WR_DEC_ERR_EN (1 << 15)
++
++/**** sb_int_bar_low register ****/
++/* Window size = 2 ^ (15 + win_size). Zero value: disable the window. */
++#define PBS_UNIT_SB_INT_BAR_LOW_WIN_SIZE_MASK 0x0000003F
++#define PBS_UNIT_SB_INT_BAR_LOW_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_UNIT_SB_INT_BAR_LOW_RSRVD_MASK 0x0000FFC0
++#define PBS_UNIT_SB_INT_BAR_LOW_RSRVD_SHIFT 6
++/* bar low address 16 MSB bits */
++#define PBS_UNIT_SB_INT_BAR_LOW_ADDR_HIGH_MASK 0xFFFF0000
++#define PBS_UNIT_SB_INT_BAR_LOW_ADDR_HIGH_SHIFT 16
++
++/**** ufc_pbs_parity_err_high register ****/
++/*
++ * Address latch in the case of a parity error in the Flash Controller internal
++ * memories.
++ */
++#define PBS_UNIT_UFC_PBS_PARITY_ERR_HIGH_ADDR_MASK 0x000000FF
++#define PBS_UNIT_UFC_PBS_PARITY_ERR_HIGH_ADDR_SHIFT 0
++
++/**** chip_id register ****/
++/* [15:0] : Dev Rev ID */
++#define PBS_UNIT_CHIP_ID_DEV_REV_ID_MASK 0x0000FFFF
++#define PBS_UNIT_CHIP_ID_DEV_REV_ID_SHIFT 0
++/* [31:16] : 0x0 - Dev ID */
++#define PBS_UNIT_CHIP_ID_DEV_ID_MASK     0xFFFF0000
++#define PBS_UNIT_CHIP_ID_DEV_ID_SHIFT    16
++
++#define PBS_UNIT_CHIP_ID_DEV_ID_ALPINE_V1       	0
++#define PBS_UNIT_CHIP_ID_DEV_ID_ALPINE_V2		1
++#define PBS_UNIT_CHIP_ID_DEV_ID_ALPINE_V3		2
++
++#define PBS_UNIT_CHIP_ID_DEV_REV_ID_ALPINE_V3_TC	0
++#define PBS_UNIT_CHIP_ID_DEV_REV_ID_ALPINE_V3_MAIN	1
++
++/**** uart0_conf_status register ****/
++/*
++ * Conf:
++ * // [0] -- DSR_N RW bit
++ * // [1] -- DCD_N RW bit
++ * // [2] -- RI_N bit
++ * // [3] -- dma_tx_ack_n
++ * // [4] – dma_rx_ack_n
++ */
++#define PBS_UNIT_UART0_CONF_STATUS_CONF_MASK 0x0000FFFF
++#define PBS_UNIT_UART0_CONF_STATUS_CONF_SHIFT 0
++/*
++ * Status:
++ * // [16] -- dtr_n RO bit
++ * // [17] -- OUT1_N RO bit
++ * // [18] -- OUT2_N RO bit
++ * // [19] -- dma_tx_req_n RO bit
++ * // [20] -- dma_tx_single_n RO bit
++ * // [21] -- dma_rx_req_n RO bit
++ * // [22] -- dma_rx_single_n RO bit
++ * // [23] -- uart_lp_req_pclk RO bit
++ * // [24] -- baudout_n RO bit
++ */
++#define PBS_UNIT_UART0_CONF_STATUS_STATUS_MASK 0xFFFF0000
++#define PBS_UNIT_UART0_CONF_STATUS_STATUS_SHIFT 16
++
++/**** uart1_conf_status register ****/
++/*
++ * Conf: // [0] -- DSR_N RW bit // [1] -- DCD_N RW bit // [2] -- RI_N bit // [3]
++ * -- dma_tx_ack_n // [4] - dma_rx_ack_n
++ */
++#define PBS_UNIT_UART1_CONF_STATUS_CONF_MASK 0x0000FFFF
++#define PBS_UNIT_UART1_CONF_STATUS_CONF_SHIFT 0
++/*
++ * Status: // [16] -- dtr_n RO bit // [17] -- OUT1_N RO bit // [18] -- OUT2_N RO
++ * bit // [19] -- dma_tx_req_n RO bit // [20] -- dma_tx_single_n RO bit // [21]
++ * -- dma_rx_req_n RO bit // [22] -- dma_rx_single_n RO bit // [23] --
++ * uart_lp_req_pclk RO bit // [24] -- baudout_n RO bit
++ */
++#define PBS_UNIT_UART1_CONF_STATUS_STATUS_MASK 0xFFFF0000
++#define PBS_UNIT_UART1_CONF_STATUS_STATUS_SHIFT 16
++
++/**** uart2_conf_status register ****/
++/*
++ * Conf: // [0] -- DSR_N RW bit // [1] -- DCD_N RW bit // [2] -- RI_N bit // [3]
++ * -- dma_tx_ack_n // [4] - dma_rx_ack_n
++ */
++#define PBS_UNIT_UART2_CONF_STATUS_CONF_MASK 0x0000FFFF
++#define PBS_UNIT_UART2_CONF_STATUS_CONF_SHIFT 0
++/*
++ * Status: // [16] -- dtr_n RO bit // [17] -- OUT1_N RO bit // [18] -- OUT2_N RO
++ * bit // [19] -- dma_tx_req_n RO bit // [20] -- dma_tx_single_n RO bit // [21]
++ * -- dma_rx_req_n RO bit // [22] -- dma_rx_single_n RO bit // [23] --
++ * uart_lp_req_pclk RO bit // [24] -- baudout_n RO bit
++ */
++#define PBS_UNIT_UART2_CONF_STATUS_STATUS_MASK 0xFFFF0000
++#define PBS_UNIT_UART2_CONF_STATUS_STATUS_SHIFT 16
++
++/**** uart3_conf_status register ****/
++/*
++ * Conf: // [0] -- DSR_N RW bit // [1] -- DCD_N RW bit // [2] -- RI_N bit // [3]
++ * -- dma_tx_ack_n // [4] - dma_rx_ack_n
++ */
++#define PBS_UNIT_UART3_CONF_STATUS_CONF_MASK 0x0000FFFF
++#define PBS_UNIT_UART3_CONF_STATUS_CONF_SHIFT 0
++/*
++ * Status: // [16] -- dtr_n RO bit // [17] -- OUT1_N RO bit // [18] -- OUT2_N RO
++ * bit // [19] -- dma_tx_req_n RO bit // [20] -- dma_tx_single_n RO bit // [21]
++ * -- dma_rx_req_n RO bit // [22] -- dma_rx_single_n RO bit // [23] --
++ * uart_lp_req_pclk RO bit // [24] -- baudout_n RO bit
++ */
++#define PBS_UNIT_UART3_CONF_STATUS_STATUS_MASK 0xFFFF0000
++#define PBS_UNIT_UART3_CONF_STATUS_STATUS_SHIFT 16
++
++/**** gpio0_conf_status register ****/
++/*
++ * Cntl:
++ * //  [7:0] nGPAFEN;              // from regfile
++ * //  [15:8] GPAFOUT;             // from regfile
++ */
++#define PBS_UNIT_GPIO0_CONF_STATUS_CONF_MASK 0x0000FFFF
++#define PBS_UNIT_GPIO0_CONF_STATUS_CONF_SHIFT 0
++/*
++ * Status:
++ * //  [24:16] GPAFIN;             // to regfile
++ */
++#define PBS_UNIT_GPIO0_CONF_STATUS_STATUS_MASK 0xFFFF0000
++#define PBS_UNIT_GPIO0_CONF_STATUS_STATUS_SHIFT 16
++
++/**** gpio1_conf_status register ****/
++/*
++ * Cntl:
++ * //  [7:0] nGPAFEN;              // from regfile
++ * //  [15:8] GPAFOUT;             // from regfile
++ */
++#define PBS_UNIT_GPIO1_CONF_STATUS_CONF_MASK 0x0000FFFF
++#define PBS_UNIT_GPIO1_CONF_STATUS_CONF_SHIFT 0
++/*
++ * Status:
++ * //  [24:16] GPAFIN;             // to regfile
++ */
++#define PBS_UNIT_GPIO1_CONF_STATUS_STATUS_MASK 0xFFFF0000
++#define PBS_UNIT_GPIO1_CONF_STATUS_STATUS_SHIFT 16
++
++/**** gpio2_conf_status register ****/
++/*
++ * Cntl:
++ * //  [7:0] nGPAFEN;              // from regfile
++ * //  [15:8] GPAFOUT;             // from regfile
++ */
++#define PBS_UNIT_GPIO2_CONF_STATUS_CONF_MASK 0x0000FFFF
++#define PBS_UNIT_GPIO2_CONF_STATUS_CONF_SHIFT 0
++/*
++ * Status:
++ * //  [24:16] GPAFIN;             // to regfile
++ */
++#define PBS_UNIT_GPIO2_CONF_STATUS_STATUS_MASK 0xFFFF0000
++#define PBS_UNIT_GPIO2_CONF_STATUS_STATUS_SHIFT 16
++
++/**** gpio3_conf_status register ****/
++/*
++ * Cntl:
++ * //  [7:0] nGPAFEN;              // from regfile
++ * //  [15:8] GPAFOUT;             // from regfile
++ */
++#define PBS_UNIT_GPIO3_CONF_STATUS_CONF_MASK 0x0000FFFF
++#define PBS_UNIT_GPIO3_CONF_STATUS_CONF_SHIFT 0
++/*
++ * Status:
++ * //  [24:16] GPAFIN;             // to regfile
++ */
++#define PBS_UNIT_GPIO3_CONF_STATUS_STATUS_MASK 0xFFFF0000
++#define PBS_UNIT_GPIO3_CONF_STATUS_STATUS_SHIFT 16
++
++/**** gpio4_conf_status register ****/
++/*
++ * Cntl:
++ * //  [7:0] nGPAFEN;              // from regfile
++ * //  [15:8] GPAFOUT;             // from regfile
++ */
++#define PBS_UNIT_GPIO4_CONF_STATUS_CONF_MASK 0x0000FFFF
++#define PBS_UNIT_GPIO4_CONF_STATUS_CONF_SHIFT 0
++/*
++ * Status:
++ * //  [24:16] GPAFIN;             // to regfile
++ */
++#define PBS_UNIT_GPIO4_CONF_STATUS_STATUS_MASK 0xFFFF0000
++#define PBS_UNIT_GPIO4_CONF_STATUS_STATUS_SHIFT 16
++
++/**** i2c_gen_conf_status register ****/
++/*
++ * cntl
++ * // [0] -- dma_tx_ack
++ * // [1] -- dma_rx_ack
++ */
++#define PBS_UNIT_I2C_GEN_CONF_STATUS_CONF_MASK 0x0000FFFF
++#define PBS_UNIT_I2C_GEN_CONF_STATUS_CONF_SHIFT 0
++/*
++ * Status
++ *
++ * // [16] – dma_tx_req RO bit
++ * // [17] -- dma_tx_single RO bit
++ * // [18] -- dma_rx_req RO bit
++ * // [19] -- dma_rx_single RO bit
++ */
++#define PBS_UNIT_I2C_GEN_CONF_STATUS_STATUS_MASK 0xFFFF0000
++#define PBS_UNIT_I2C_GEN_CONF_STATUS_STATUS_SHIFT 16
++
++/**** watch_dog_reset_out register ****/
++/*
++ * [0] If set to 1'b1, WD0 cannot generate reset_out_n
++ * [1] If set to 1'b1, WD1 cannot generate reset_out_n
++ * [2] If set to 1'b1, WD2 cannot generate reset_out_n
++ * [3] If set to 1'b1, WD3 cannot generate reset_out_n
++ * [4] If set to 1'b1, WD4 cannot generate reset_out_n
++ * [5] If set to 1'b1, WD5 cannot generate reset_out_n
++ * [6] If set to 1'b1, WD6 cannot generate reset_out_n
++ * [7] If set to 1'b1, WD7 cannot generate reset_out_n
++ */
++#define PBS_UNIT_WATCH_DOG_RESET_OUT_DISABLE_MASK 0x000000FF
++#define PBS_UNIT_WATCH_DOG_RESET_OUT_DISABLE_SHIFT 0
++
++/**** otp_cntl register ****/
++/* from reg file Config To bypass the copy from OTPW to OTPR */
++#define PBS_UNIT_OTP_CNTL_IGNORE_OTPW    (1 << 0)
++/* Not in use.Comes from bond. */
++#define PBS_UNIT_OTP_CNTL_IGNORE_PRELOAD (1 << 1)
++/* Margin read from the fuse box */
++#define PBS_UNIT_OTP_CNTL_OTPW_MARGIN_READ (1 << 2)
++/* Indicates when OTPis  busy.  */
++#define PBS_UNIT_OTP_CNTL_OTP_BUSY       (1 << 3)
++
++/**** otp_cfg_0 register ****/
++/* Cfg  to OTP cntl. */
++#define PBS_UNIT_OTP_CFG_0_CFG_OTPW_PWRDN_CNT_MASK 0x0000FFFF
++#define PBS_UNIT_OTP_CFG_0_CFG_OTPW_PWRDN_CNT_SHIFT 0
++/* Cfg  to OTP cntl. */
++#define PBS_UNIT_OTP_CFG_0_CFG_OTPW_READ_CNT_MASK 0xFFFF0000
++#define PBS_UNIT_OTP_CFG_0_CFG_OTPW_READ_CNT_SHIFT 16
++
++/**** otp_cfg_1 register ****/
++/* Cfg  to OTP cntl.  */
++#define PBS_UNIT_OTP_CFG_1_CFG_OTPW_PGM_CNT_MASK 0x0000FFFF
++#define PBS_UNIT_OTP_CFG_1_CFG_OTPW_PGM_CNT_SHIFT 0
++/* Cfg  to OTP cntl. */
++#define PBS_UNIT_OTP_CFG_1_CFG_OTPW_PREP_CNT_MASK 0xFFFF0000
++#define PBS_UNIT_OTP_CFG_1_CFG_OTPW_PREP_CNT_SHIFT 16
++
++/**** otp_cfg_3 register ****/
++/* Cfg  to OTP cntl. */
++#define PBS_UNIT_OTP_CFG_3_CFG_OTPW_PS18_CNT_MASK 0x0000FFFF
++#define PBS_UNIT_OTP_CFG_3_CFG_OTPW_PS18_CNT_SHIFT 0
++/* Cfg  to OTP cntl. */
++#define PBS_UNIT_OTP_CFG_3_CFG_OTPW_PWRUP_CNT_MASK 0xFFFF0000
++#define PBS_UNIT_OTP_CFG_3_CFG_OTPW_PWRUP_CNT_SHIFT 16
++
++/**** nb_nic_regs_bar_low register ****/
++/* Window size = 2 ^ (15 + win_size). Zero value: disable the window. */
++#define PBS_UNIT_NB_NIC_REGS_BAR_LOW_WIN_SIZE_MASK 0x0000003F
++#define PBS_UNIT_NB_NIC_REGS_BAR_LOW_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_UNIT_NB_NIC_REGS_BAR_LOW_RSRVD_MASK 0x0000FFC0
++#define PBS_UNIT_NB_NIC_REGS_BAR_LOW_RSRVD_SHIFT 6
++/* bar low address 16 MSB bits */
++#define PBS_UNIT_NB_NIC_REGS_BAR_LOW_ADDR_HIGH_MASK 0xFFFF0000
++#define PBS_UNIT_NB_NIC_REGS_BAR_LOW_ADDR_HIGH_SHIFT 16
++
++/**** sb_nic_regs_bar_low register ****/
++/* Window size = 2 ^ (15 + win_size). Zero value: disable the window. */
++#define PBS_UNIT_SB_NIC_REGS_BAR_LOW_WIN_SIZE_MASK 0x0000003F
++#define PBS_UNIT_SB_NIC_REGS_BAR_LOW_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_UNIT_SB_NIC_REGS_BAR_LOW_RSRVD_MASK 0x0000FFC0
++#define PBS_UNIT_SB_NIC_REGS_BAR_LOW_RSRVD_SHIFT 6
++/* bar low address 16 MSB bits */
++#define PBS_UNIT_SB_NIC_REGS_BAR_LOW_ADDR_HIGH_MASK 0xFFFF0000
++#define PBS_UNIT_SB_NIC_REGS_BAR_LOW_ADDR_HIGH_SHIFT 16
++
++/**** serdes_mux_multi_0 register ****/
++/* SerDes one hot mux control.  For details see datasheet.  */
++#define PBS_UNIT_SERDES_MUX_MULTI_0_SELECT_OH_SERDES_8_MASK 0x00000007
++#define PBS_UNIT_SERDES_MUX_MULTI_0_SELECT_OH_SERDES_8_SHIFT 0
++/* Reserved */
++#define PBS_UNIT_SERDES_MUX_MULTI_0_RSRVD_3 (1 << 3)
++/* SerDes one hot mux control.  For details see datasheet.  */
++#define PBS_UNIT_SERDES_MUX_MULTI_0_SELECT_OH_SERDES_9_MASK 0x00000070
++#define PBS_UNIT_SERDES_MUX_MULTI_0_SELECT_OH_SERDES_9_SHIFT 4
++/* Reserved */
++#define PBS_UNIT_SERDES_MUX_MULTI_0_RSRVD_7 (1 << 7)
++/* SerDes one hot mux control.  For details see datasheet.  */
++#define PBS_UNIT_SERDES_MUX_MULTI_0_SELECT_OH_SERDES_10_MASK 0x00000700
++#define PBS_UNIT_SERDES_MUX_MULTI_0_SELECT_OH_SERDES_10_SHIFT 8
++/* Reserved */
++#define PBS_UNIT_SERDES_MUX_MULTI_0_RSRVD_11 (1 << 11)
++/* SerDes one hot mux control.  For details see datasheet.  */
++#define PBS_UNIT_SERDES_MUX_MULTI_0_SELECT_OH_SERDES_11_MASK 0x00007000
++#define PBS_UNIT_SERDES_MUX_MULTI_0_SELECT_OH_SERDES_11_SHIFT 12
++/* Reserved */
++#define PBS_UNIT_SERDES_MUX_MULTI_0_RSRVD_15 (1 << 15)
++/* SerDes one hot mux control.  For details see datasheet.  */
++#define PBS_UNIT_SERDES_MUX_MULTI_0_SELECT_OH_SERDES_12_MASK 0x00030000
++#define PBS_UNIT_SERDES_MUX_MULTI_0_SELECT_OH_SERDES_12_SHIFT 16
++/* SerDes one hot mux control.  For details see datasheet.  */
++#define PBS_UNIT_SERDES_MUX_MULTI_0_SELECT_OH_SERDES_13_MASK 0x000C0000
++#define PBS_UNIT_SERDES_MUX_MULTI_0_SELECT_OH_SERDES_13_SHIFT 18
++/* SerDes one hot mux control.  For details see datasheet.  */
++#define PBS_UNIT_SERDES_MUX_MULTI_0_SELECT_OH_SERDES_14_MASK 0x00300000
++#define PBS_UNIT_SERDES_MUX_MULTI_0_SELECT_OH_SERDES_14_SHIFT 20
++/* SerDes one hot mux control.  For details see datasheet.  */
++#define PBS_UNIT_SERDES_MUX_MULTI_0_SELECT_OH_SERDES_15_MASK 0x00C00000
++#define PBS_UNIT_SERDES_MUX_MULTI_0_SELECT_OH_SERDES_15_SHIFT 22
++/* Reserved */
++#define PBS_UNIT_SERDES_MUX_MULTI_0_RSRVD_MASK 0xFF000000
++#define PBS_UNIT_SERDES_MUX_MULTI_0_RSRVD_SHIFT 24
++
++/*
++ * 2'b01 - select sata_b[0]
++ * 2'b10 - select eth_a[0]
++ */
++#define PBS_UNIT_SERDES_MUX_MULTI_0_ALPINE_V2_SELECT_OH_SERDES_8_MASK 0x00000003
++#define PBS_UNIT_SERDES_MUX_MULTI_0_ALPINE_V2_SELECT_OH_SERDES_8_SHIFT 0
++/*
++ * 3'b001 - select sata_b[1]
++ * 3'b010 - select eth_b[0]
++ * 3'b100 - select eth_a[1]
++ */
++#define PBS_UNIT_SERDES_MUX_MULTI_0_ALPINE_V2_SELECT_OH_SERDES_9_MASK 0x00000070
++#define PBS_UNIT_SERDES_MUX_MULTI_0_ALPINE_V2_SELECT_OH_SERDES_9_SHIFT 4
++/*
++ * 3'b001 - select sata_b[2]
++ * 3'b010 - select eth_c[0]
++ * 3'b100 - select eth_a[2]
++ */
++#define PBS_UNIT_SERDES_MUX_MULTI_0_ALPINE_V2_SELECT_OH_SERDES_10_MASK 0x00000700
++#define PBS_UNIT_SERDES_MUX_MULTI_0_ALPINE_V2_SELECT_OH_SERDES_10_SHIFT 8
++/*
++ * 3'b001 - select sata_b[3]
++ * 3'b010 - select eth_d[0]
++ * 3'b100 - select eth_a[3]
++ */
++#define PBS_UNIT_SERDES_MUX_MULTI_0_ALPINE_V2_SELECT_OH_SERDES_11_MASK 0x00007000
++#define PBS_UNIT_SERDES_MUX_MULTI_0_ALPINE_V2_SELECT_OH_SERDES_11_SHIFT 12
++/*
++ * 2'b01 - select eth_a[0]
++ * 2'b10 - select sata_a[0]
++ */
++#define PBS_UNIT_SERDES_MUX_MULTI_0_ALPINE_V2_SELECT_OH_SERDES_12_MASK 0x00030000
++#define PBS_UNIT_SERDES_MUX_MULTI_0_ALPINE_V2_SELECT_OH_SERDES_12_SHIFT 16
++/*
++ * 3'b001 - select eth_b[0]
++ * 3'b010 - select eth_c[1]
++ * 3'b100 - select sata_a[1]
++ */
++#define PBS_UNIT_SERDES_MUX_MULTI_0_ALPINE_V2_SELECT_OH_SERDES_13_MASK 0x00700000
++#define PBS_UNIT_SERDES_MUX_MULTI_0_ALPINE_V2_SELECT_OH_SERDES_13_SHIFT 20
++/*
++ * 3'b001 - select eth_a[0]
++ * 3'b010 - select eth_c[2]
++ * 3'b100 - select sata_a[2]
++ */
++#define PBS_UNIT_SERDES_MUX_MULTI_0_ALPINE_V2_SELECT_OH_SERDES_14_MASK 0x07000000
++#define PBS_UNIT_SERDES_MUX_MULTI_0_ALPINE_V2_SELECT_OH_SERDES_14_SHIFT 24
++/*
++ * 3'b001 - select eth_d[0]
++ * 3'b010 - select eth_c[3]
++ * 3'b100 - select sata_a[3]
++ */
++#define PBS_UNIT_SERDES_MUX_MULTI_0_ALPINE_V2_SELECT_OH_SERDES_15_MASK 0x70000000
++#define PBS_UNIT_SERDES_MUX_MULTI_0_ALPINE_V2_SELECT_OH_SERDES_15_SHIFT 28
++
++/**** serdes_mux_multi_1 register ****/
++/* SerDes one hot mux control.  For details see datasheet.  */
++#define PBS_UNIT_SERDES_MUX_MULTI_1_SELECT_OH_ETH_A_0_MASK 0x00000003
++#define PBS_UNIT_SERDES_MUX_MULTI_1_SELECT_OH_ETH_A_0_SHIFT 0
++/* Reserved */
++#define PBS_UNIT_SERDES_MUX_MULTI_1_RSRVD_3_2_MASK 0x0000000C
++#define PBS_UNIT_SERDES_MUX_MULTI_1_RSRVD_3_2_SHIFT 2
++/* SerDes one hot mux control.  For details see datasheet.  */
++#define PBS_UNIT_SERDES_MUX_MULTI_1_SELECT_OH_ETH_B_0_MASK 0x00000070
++#define PBS_UNIT_SERDES_MUX_MULTI_1_SELECT_OH_ETH_B_0_SHIFT 4
++/* Reserved */
++#define PBS_UNIT_SERDES_MUX_MULTI_1_RSRVD_7 (1 << 7)
++/* SerDes one hot mux control.  For details see datasheet.  */
++#define PBS_UNIT_SERDES_MUX_MULTI_1_SELECT_OH_ETH_C_0_MASK 0x00000300
++#define PBS_UNIT_SERDES_MUX_MULTI_1_SELECT_OH_ETH_C_0_SHIFT 8
++/* Reserved */
++#define PBS_UNIT_SERDES_MUX_MULTI_1_RSRVD_11_10_MASK 0x00000C00
++#define PBS_UNIT_SERDES_MUX_MULTI_1_RSRVD_11_10_SHIFT 10
++/* SerDes one hot mux control.  For details see datasheet.  */
++#define PBS_UNIT_SERDES_MUX_MULTI_1_SELECT_OH_ETH_D_0_MASK 0x00007000
++#define PBS_UNIT_SERDES_MUX_MULTI_1_SELECT_OH_ETH_D_0_SHIFT 12
++/* Reserved */
++#define PBS_UNIT_SERDES_MUX_MULTI_1_RSRVD_MASK 0xFFFF8000
++#define PBS_UNIT_SERDES_MUX_MULTI_1_RSRVD_SHIFT 15
++
++/**** pbs_ulpi_mux_conf register ****/
++/*
++ * Value 0 – Select dedicated pins for the USB-1 inputs.
++ * Value 1-    Select PBS mux pins for the USB-1 inputs.
++ * [0] ULPI_B_CLK
++ * [1] ULPI_B_DIR
++ * [2] ULPI_B_NXT
++ * [10:3] ULPI_B_DATA[7:0]
++ */
++#define PBS_UNIT_PBS_ULPI_MUX_CONF_SEL_UPLI_IN_PBSMUX_MASK 0x000007FF
++#define PBS_UNIT_PBS_ULPI_MUX_CONF_SEL_UPLI_IN_PBSMUX_SHIFT 0
++/*
++ * [3] - Force to zero
++ * [2] == 1 - Force register selection
++ * [1 : 0] -Binary selection of the input in bypass mode
++ */
++#define PBS_UNIT_PBS_ULPI_MUX_CONF_REG_MDIO_BYPASS_SEL_MASK 0x0000F000
++#define PBS_UNIT_PBS_ULPI_MUX_CONF_REG_MDIO_BYPASS_SEL_SHIFT 12
++/*
++ * [0] Sets the clk_ulpi OE for USB0, 1'b0 set to input, 1'b1 set to output.
++ * [1] Sets the clk_ulpi OE for USB01, 1'b0 set to input, 1'b1 set to output.
++ */
++#define PBS_UNIT_PBS_ULPI_MUX_CONF_RSRVD_MASK 0xFFFF0000
++#define PBS_UNIT_PBS_ULPI_MUX_CONF_RSRVD_SHIFT 16
++
++/**** wr_once_dbg_dis_ovrd_reg register ****/
++/* This register can be written only once. Use in the secure boot process. */
++#define PBS_UNIT_WR_ONCE_DBG_DIS_OVRD_REG_WR_ONCE_DBG_DIS_OVRD (1 << 0)
++
++#define PBS_UNIT_WR_ONCE_DBG_DIS_OVRD_REG_RSRVD_MASK 0xFFFFFFFE
++#define PBS_UNIT_WR_ONCE_DBG_DIS_OVRD_REG_RSRVD_SHIFT 1
++
++/**** gpio5_conf_status register ****/
++/*
++ * Cntl: // [7:0] nGPAFEN; // from regfile // [15:8] GPAFOUT; // from regfile
++ */
++#define PBS_UNIT_GPIO5_CONF_STATUS_CONF_MASK 0x0000FFFF
++#define PBS_UNIT_GPIO5_CONF_STATUS_CONF_SHIFT 0
++/* Status: //  [24:16] GPAFIN;             // to regfile */
++#define PBS_UNIT_GPIO5_CONF_STATUS_STATUS_MASK 0xFFFF0000
++#define PBS_UNIT_GPIO5_CONF_STATUS_STATUS_SHIFT 16
++
++/**** pcie_mem3_bar_low register ****/
++/* Window size = 2 ^ (15 + win_size). Zero value: disable the window. */
++#define PBS_UNIT_PCIE_MEM3_BAR_LOW_WIN_SIZE_MASK 0x0000003F
++#define PBS_UNIT_PCIE_MEM3_BAR_LOW_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_UNIT_PCIE_MEM3_BAR_LOW_RSRVD_MASK 0x0000FFC0
++#define PBS_UNIT_PCIE_MEM3_BAR_LOW_RSRVD_SHIFT 6
++/* Reserved */
++#define PBS_UNIT_PCIE_MEM3_BAR_LOW_ADDR_HIGH_MASK 0xFFFF0000
++#define PBS_UNIT_PCIE_MEM3_BAR_LOW_ADDR_HIGH_SHIFT 16
++
++/**** pcie_mem4_bar_low register ****/
++/* Window size = 2 ^ (15 + win_size). Zero value: disable the window. */
++#define PBS_UNIT_PCIE_MEM4_BAR_LOW_WIN_SIZE_MASK 0x0000003F
++#define PBS_UNIT_PCIE_MEM4_BAR_LOW_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_UNIT_PCIE_MEM4_BAR_LOW_RSRVD_MASK 0x0000FFC0
++#define PBS_UNIT_PCIE_MEM4_BAR_LOW_RSRVD_SHIFT 6
++/* Reserved */
++#define PBS_UNIT_PCIE_MEM4_BAR_LOW_ADDR_HIGH_MASK 0xFFFF0000
++#define PBS_UNIT_PCIE_MEM4_BAR_LOW_ADDR_HIGH_SHIFT 16
++
++/**** pcie_mem5_bar_low register ****/
++/* Window size = 2 ^ (15 + win_size). Zero value: disable the window. */
++#define PBS_UNIT_PCIE_MEM5_BAR_LOW_WIN_SIZE_MASK 0x0000003F
++#define PBS_UNIT_PCIE_MEM5_BAR_LOW_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_UNIT_PCIE_MEM5_BAR_LOW_RSRVD_MASK 0x0000FFC0
++#define PBS_UNIT_PCIE_MEM5_BAR_LOW_RSRVD_SHIFT 6
++/* Reserved */
++#define PBS_UNIT_PCIE_MEM5_BAR_LOW_ADDR_HIGH_MASK 0xFFFF0000
++#define PBS_UNIT_PCIE_MEM5_BAR_LOW_ADDR_HIGH_SHIFT 16
++
++/**** pcie_ext_ecam3_bar_low register ****/
++/* Window size = 2 ^ (15 + win_size). Zero value: disable the window. */
++#define PBS_UNIT_PCIE_EXT_ECAM3_BAR_LOW_WIN_SIZE_MASK 0x0000003F
++#define PBS_UNIT_PCIE_EXT_ECAM3_BAR_LOW_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_UNIT_PCIE_EXT_ECAM3_BAR_LOW_RSRVD_MASK 0x0000FFC0
++#define PBS_UNIT_PCIE_EXT_ECAM3_BAR_LOW_RSRVD_SHIFT 6
++/* Reserved */
++#define PBS_UNIT_PCIE_EXT_ECAM3_BAR_LOW_ADDR_HIGH_MASK 0xFFFF0000
++#define PBS_UNIT_PCIE_EXT_ECAM3_BAR_LOW_ADDR_HIGH_SHIFT 16
++
++/**** pcie_ext_ecam4_bar_low register ****/
++/* Window size = 2 ^ (15 + win_size). Zero value: disable the window. */
++#define PBS_UNIT_PCIE_EXT_ECAM4_BAR_LOW_WIN_SIZE_MASK 0x0000003F
++#define PBS_UNIT_PCIE_EXT_ECAM4_BAR_LOW_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_UNIT_PCIE_EXT_ECAM4_BAR_LOW_RSRVD_MASK 0x0000FFC0
++#define PBS_UNIT_PCIE_EXT_ECAM4_BAR_LOW_RSRVD_SHIFT 6
++/* Reserved */
++#define PBS_UNIT_PCIE_EXT_ECAM4_BAR_LOW_ADDR_HIGH_MASK 0xFFFF0000
++#define PBS_UNIT_PCIE_EXT_ECAM4_BAR_LOW_ADDR_HIGH_SHIFT 16
++
++/**** pcie_ext_ecam5_bar_low register ****/
++/* Window size = 2 ^ (15 + win_size). Zero value: disable the window. */
++#define PBS_UNIT_PCIE_EXT_ECAM5_BAR_LOW_WIN_SIZE_MASK 0x0000003F
++#define PBS_UNIT_PCIE_EXT_ECAM5_BAR_LOW_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_UNIT_PCIE_EXT_ECAM5_BAR_LOW_RSRVD_MASK 0x0000FFC0
++#define PBS_UNIT_PCIE_EXT_ECAM5_BAR_LOW_RSRVD_SHIFT 6
++/* Reserved */
++#define PBS_UNIT_PCIE_EXT_ECAM5_BAR_LOW_ADDR_HIGH_MASK 0xFFFF0000
++#define PBS_UNIT_PCIE_EXT_ECAM5_BAR_LOW_ADDR_HIGH_SHIFT 16
++
++/**** low_latency_sram_bar_low register ****/
++/* Window size = 2 ^ (15 + win_size). Zero value: disable the window. */
++#define PBS_UNIT_LOW_LATENCY_SRAM_BAR_LOW_WIN_SIZE_MASK 0x0000003F
++#define PBS_UNIT_LOW_LATENCY_SRAM_BAR_LOW_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_UNIT_LOW_LATENCY_SRAM_BAR_LOW_RSRVD_MASK 0x0000FFC0
++#define PBS_UNIT_LOW_LATENCY_SRAM_BAR_LOW_RSRVD_SHIFT 6
++/* Reserved */
++#define PBS_UNIT_LOW_LATENCY_SRAM_BAR_LOW_ADDR_HIGH_MASK 0xFFFF0000
++#define PBS_UNIT_LOW_LATENCY_SRAM_BAR_LOW_ADDR_HIGH_SHIFT 16
++
++/**** pbs_sb2nb_cfg_dram_remap register ****/
++#define PBS_UNIT_SB2NB_REMAP_BASE_ADDR_SHIFT		5
++#define PBS_UNIT_SB2NB_REMAP_BASE_ADDR_MASK		0x0000FFE0
++#define PBS_UNIT_SB2NB_REMAP_TRANSL_BASE_ADDR_SHIFT	21
++#define PBS_UNIT_SB2NB_REMAP_TRANSL_BASE_ADDR_MASK	0xFFE00000
++
++/* For remapping are used bits [39 - 29] of DRAM 40bit Physical address */
++#define PBS_UNIT_DRAM_SRC_REMAP_BASE_ADDR_SHIFT	29
++#define PBS_UNIT_DRAM_DST_REMAP_BASE_ADDR_SHIFT	29
++#define PBS_UNIT_DRAM_REMAP_BASE_ADDR_MASK	0xFFE0000000UL
++
++
++/**** serdes_mux_eth register ****/
++/*
++ * 2'b01 - eth_a[0] from serdes_8
++ * 2'b10 - eth_a[0] from serdes_14
++ */
++#define PBS_UNIT_SERDES_MUX_ETH_ALPINE_V2_SELECT_OH_ETH_A_0_MASK 0x00000003
++#define PBS_UNIT_SERDES_MUX_ETH_ALPINE_V2_SELECT_OH_ETH_A_0_SHIFT 0
++/*
++ * 2'b01 - eth_b[0] from serdes_9
++ * 2'b10 - eth_b[0] from serdes_13
++ */
++#define PBS_UNIT_SERDES_MUX_ETH_ALPINE_V2_SELECT_OH_ETH_B_0_MASK 0x00000030
++#define PBS_UNIT_SERDES_MUX_ETH_ALPINE_V2_SELECT_OH_ETH_B_0_SHIFT 4
++/*
++ * 2'b01 - eth_c[0] from serdes_10
++ * 2'b10 - eth_c[0] from serdes_12
++ */
++#define PBS_UNIT_SERDES_MUX_ETH_ALPINE_V2_SELECT_OH_ETH_C_0_MASK 0x00000300
++#define PBS_UNIT_SERDES_MUX_ETH_ALPINE_V2_SELECT_OH_ETH_C_0_SHIFT 8
++/*
++ * 2'b01 - eth_d[0] from serdes_11
++ * 2'b10 - eth_d[0] from serdes_15
++ */
++#define PBS_UNIT_SERDES_MUX_ETH_ALPINE_V2_SELECT_OH_ETH_D_0_MASK 0x00003000
++#define PBS_UNIT_SERDES_MUX_ETH_ALPINE_V2_SELECT_OH_ETH_D_0_SHIFT 12
++/* which lane's is master clk */
++#define PBS_UNIT_SERDES_MUX_ETH_ALPINE_V2_SELECT_OH_ETH_A_ICK_MASTER_MASK 0x00030000
++#define PBS_UNIT_SERDES_MUX_ETH_ALPINE_V2_SELECT_OH_ETH_A_ICK_MASTER_SHIFT 16
++/* which lane's is master clk */
++#define PBS_UNIT_SERDES_MUX_ETH_ALPINE_V2_SELECT_OH_ETH_C_ICK_MASTER_MASK 0x00300000
++#define PBS_UNIT_SERDES_MUX_ETH_ALPINE_V2_SELECT_OH_ETH_C_ICK_MASTER_SHIFT 20
++/* enable xlaui on eth a */
++#define PBS_UNIT_SERDES_MUX_ETH_ALPINE_V2_SELECT_OH_ETH_A_XLAUI_ENABLE (1 << 24)
++/* enable xlaui on eth c */
++#define PBS_UNIT_SERDES_MUX_ETH_ALPINE_V2_SELECT_OH_ETH_C_XLAUI_ENABLE (1 << 28)
++
++/**** serdes_mux_pcie register ****/
++/*
++ * 2'b01 - select pcie_b[0] from serdes 2
++ * 2'b10 - select pcie_b[0] from serdes 4
++ */
++#define PBS_UNIT_SERDES_MUX_PCIE_ALPINE_V2_SELECT_OH_PCIE_B_0_MASK 0x00000003
++#define PBS_UNIT_SERDES_MUX_PCIE_ALPINE_V2_SELECT_OH_PCIE_B_0_SHIFT 0
++/*
++ * 2'b01 - select pcie_b[1] from serdes 3
++ * 2'b10 - select pcie_b[1] from serdes 5
++ */
++#define PBS_UNIT_SERDES_MUX_PCIE_ALPINE_V2_SELECT_OH_PCIE_B_1_MASK 0x00000030
++#define PBS_UNIT_SERDES_MUX_PCIE_ALPINE_V2_SELECT_OH_PCIE_B_1_SHIFT 4
++/*
++ * 2'b01 - select pcie_d[0] from serdes 10
++ * 2'b10 - select pcie_d[0] from serdes 12
++ */
++#define PBS_UNIT_SERDES_MUX_PCIE_ALPINE_V2_SELECT_OH_PCIE_D_0_MASK 0x00000300
++#define PBS_UNIT_SERDES_MUX_PCIE_ALPINE_V2_SELECT_OH_PCIE_D_0_SHIFT 8
++/*
++ * 2'b01 - select pcie_d[1] from serdes 11
++ * 2'b10 - select pcie_d[1] from serdes 13
++ */
++#define PBS_UNIT_SERDES_MUX_PCIE_ALPINE_V2_SELECT_OH_PCIE_D_1_MASK 0x00003000
++#define PBS_UNIT_SERDES_MUX_PCIE_ALPINE_V2_SELECT_OH_PCIE_D_1_SHIFT 12
++
++/**** serdes_mux_sata register ****/
++/*
++ * 2'b01 - select sata_a from serdes group 1
++ * 2'b10 - select sata_a from serdes group 3
++ */
++#define PBS_UNIT_SERDES_MUX_SATA_SELECT_OH_SATA_A_MASK 0x00000003
++#define PBS_UNIT_SERDES_MUX_SATA_SELECT_OH_SATA_A_SHIFT 0
++/* Reserved */
++#define PBS_UNIT_SERDES_MUX_SATA_RESERVED_3_2_MASK 0x0000000C
++#define PBS_UNIT_SERDES_MUX_SATA_RESERVED_3_2_SHIFT 2
++/* Reserved */
++#define PBS_UNIT_SERDES_MUX_SATA_RESERVED_MASK 0xFFFFFFF0
++#define PBS_UNIT_SERDES_MUX_SATA_RESERVED_SHIFT 4
++
++/**** bar1_orig register ****/
++/*
++ * Window size = 2 ^ (11 + win_size).
++ * Zero value: disable the window.
++ */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR1_ORIG_WIN_SIZE_MASK 0x00000007
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR1_ORIG_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR1_ORIG_RSRVD_MASK 0x00000FF8
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR1_ORIG_RSRVD_SHIFT 3
++/*
++ * offset within the SRAM, in resolution of 4KB.
++ * Only offsets which are inside the boundaries of the SRAM bar are allowed
++ */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR1_ORIG_ADDR_HIGH_MASK 0xFFFFF000
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR1_ORIG_ADDR_HIGH_SHIFT 12
++
++/**** bar1_remap register ****/
++/* Reserved fields */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR1_REMAP_RSRVD_MASK 0x00000FFF
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR1_REMAP_RSRVD_SHIFT 0
++/* remapped address */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR1_REMAP_ADDR_HIGH_MASK 0xFFFFF000
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR1_REMAP_ADDR_HIGH_SHIFT 12
++
++/**** bar2_orig register ****/
++/*
++ * Window size = 2 ^ (11 + win_size).
++ * Zero value: disable the window.
++ */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR2_ORIG_WIN_SIZE_MASK 0x00000007
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR2_ORIG_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR2_ORIG_RSRVD_MASK 0x00000FF8
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR2_ORIG_RSRVD_SHIFT 3
++/*
++ * offset within the SRAM, in resolution of 4KB.
++ * Only offsets which are inside the boundaries of the SRAM bar are allowed
++ */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR2_ORIG_ADDR_HIGH_MASK 0xFFFFF000
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR2_ORIG_ADDR_HIGH_SHIFT 12
++
++/**** bar2_remap register ****/
++/* Reserved fields */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR2_REMAP_RSRVD_MASK 0x00000FFF
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR2_REMAP_RSRVD_SHIFT 0
++/* remapped address */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR2_REMAP_ADDR_HIGH_MASK 0xFFFFF000
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR2_REMAP_ADDR_HIGH_SHIFT 12
++
++/**** bar3_orig register ****/
++/*
++ * Window size = 2 ^ (11 + win_size).
++ * Zero value: disable the window.
++ */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR3_ORIG_WIN_SIZE_MASK 0x00000007
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR3_ORIG_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR3_ORIG_RSRVD_MASK 0x00000FF8
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR3_ORIG_RSRVD_SHIFT 3
++/*
++ * offset within the SRAM, in resolution of 4KB.
++ * Only offsets which are inside the boundaries of the SRAM bar are allowed
++ */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR3_ORIG_ADDR_HIGH_MASK 0xFFFFF000
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR3_ORIG_ADDR_HIGH_SHIFT 12
++
++/**** bar3_remap register ****/
++/* Reserved fields */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR3_REMAP_RSRVD_MASK 0x00000FFF
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR3_REMAP_RSRVD_SHIFT 0
++/* remapped address */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR3_REMAP_ADDR_HIGH_MASK 0xFFFFF000
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR3_REMAP_ADDR_HIGH_SHIFT 12
++
++/**** bar4_orig register ****/
++/*
++ * Window size = 2 ^ (11 + win_size).
++ * Zero value: disable the window.
++ */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR4_ORIG_WIN_SIZE_MASK 0x00000007
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR4_ORIG_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR4_ORIG_RSRVD_MASK 0x00000FF8
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR4_ORIG_RSRVD_SHIFT 3
++/*
++ * offset within the SRAM, in resolution of 4KB.
++ * Only offsets which are inside the boundaries of the SRAM bar are allowed
++ */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR4_ORIG_ADDR_HIGH_MASK 0xFFFFF000
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR4_ORIG_ADDR_HIGH_SHIFT 12
++
++/**** bar4_remap register ****/
++/* Reserved fields */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR4_REMAP_RSRVD_MASK 0x00000FFF
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR4_REMAP_RSRVD_SHIFT 0
++/* remapped address */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR4_REMAP_ADDR_HIGH_MASK 0xFFFFF000
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR4_REMAP_ADDR_HIGH_SHIFT 12
++
++/**** bar5_orig register ****/
++/*
++ * Window size = 2 ^ (11 + win_size).
++ * Zero value: disable the window.
++ */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR5_ORIG_WIN_SIZE_MASK 0x00000007
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR5_ORIG_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR5_ORIG_RSRVD_MASK 0x00000FF8
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR5_ORIG_RSRVD_SHIFT 3
++/*
++ * offset within the SRAM, in resolution of 4KB.
++ * Only offsets which are inside the boundaries of the SRAM bar are allowed
++ */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR5_ORIG_ADDR_HIGH_MASK 0xFFFFF000
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR5_ORIG_ADDR_HIGH_SHIFT 12
++
++/**** bar5_remap register ****/
++/* Reserved fields */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR5_REMAP_RSRVD_MASK 0x00000FFF
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR5_REMAP_RSRVD_SHIFT 0
++/* remapped address */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR5_REMAP_ADDR_HIGH_MASK 0xFFFFF000
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR5_REMAP_ADDR_HIGH_SHIFT 12
++
++/**** bar6_orig register ****/
++/*
++ * Window size = 2 ^ (11 + win_size).
++ * Zero value: disable the window.
++ */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR6_ORIG_WIN_SIZE_MASK 0x00000007
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR6_ORIG_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR6_ORIG_RSRVD_MASK 0x00000FF8
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR6_ORIG_RSRVD_SHIFT 3
++/*
++ * offset within the SRAM, in resolution of 4KB.
++ * Only offsets which are inside the boundaries of the SRAM bar are allowed
++ */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR6_ORIG_ADDR_HIGH_MASK 0xFFFFF000
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR6_ORIG_ADDR_HIGH_SHIFT 12
++
++/**** bar6_remap register ****/
++/* Reserved fields */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR6_REMAP_RSRVD_MASK 0x00000FFF
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR6_REMAP_RSRVD_SHIFT 0
++/* remapped address */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR6_REMAP_ADDR_HIGH_MASK 0xFFFFF000
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR6_REMAP_ADDR_HIGH_SHIFT 12
++
++/**** bar7_orig register ****/
++/*
++ * Window size = 2 ^ (11 + win_size).
++ * Zero value: disable the window.
++ */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR7_ORIG_WIN_SIZE_MASK 0x00000007
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR7_ORIG_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR7_ORIG_RSRVD_MASK 0x00000FF8
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR7_ORIG_RSRVD_SHIFT 3
++/*
++ * offset within the SRAM, in resolution of 4KB.
++ * Only offsets which are inside the boundaries of the SRAM bar are allowed
++ */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR7_ORIG_ADDR_HIGH_MASK 0xFFFFF000
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR7_ORIG_ADDR_HIGH_SHIFT 12
++
++/**** bar7_remap register ****/
++/* Reserved fields */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR7_REMAP_RSRVD_MASK 0x00000FFF
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR7_REMAP_RSRVD_SHIFT 0
++/* remapped address */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR7_REMAP_ADDR_HIGH_MASK 0xFFFFF000
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR7_REMAP_ADDR_HIGH_SHIFT 12
++
++/**** bar8_orig register ****/
++/*
++ * Window size = 2 ^ (11 + win_size).
++ * Zero value: disable the window.
++ */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR8_ORIG_WIN_SIZE_MASK 0x00000007
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR8_ORIG_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR8_ORIG_RSRVD_MASK 0x00000FF8
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR8_ORIG_RSRVD_SHIFT 3
++/*
++ * offset within the SRAM, in resolution of 4KB.
++ * Only offsets which are inside the boundaries of the SRAM bar are allowed
++ */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR8_ORIG_ADDR_HIGH_MASK 0xFFFFF000
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR8_ORIG_ADDR_HIGH_SHIFT 12
++
++/**** bar8_remap register ****/
++/* Reserved fields */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR8_REMAP_RSRVD_MASK 0x00000FFF
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR8_REMAP_RSRVD_SHIFT 0
++/* remapped address */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR8_REMAP_ADDR_HIGH_MASK 0xFFFFF000
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR8_REMAP_ADDR_HIGH_SHIFT 12
++
++/**** bar9_orig register ****/
++/*
++ * Window size = 2 ^ (11 + win_size).
++ * Zero value: disable the window.
++ */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR9_ORIG_WIN_SIZE_MASK 0x00000007
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR9_ORIG_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR9_ORIG_RSRVD_MASK 0x00000FF8
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR9_ORIG_RSRVD_SHIFT 3
++/*
++ * offset within the SRAM, in resolution of 4KB.
++ * Only offsets which are inside the boundaries of the SRAM bar are allowed
++ */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR9_ORIG_ADDR_HIGH_MASK 0xFFFFF000
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR9_ORIG_ADDR_HIGH_SHIFT 12
++
++/**** bar9_remap register ****/
++/* Reserved fields */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR9_REMAP_RSRVD_MASK 0x00000FFF
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR9_REMAP_RSRVD_SHIFT 0
++/* remapped address */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR9_REMAP_ADDR_HIGH_MASK 0xFFFFF000
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR9_REMAP_ADDR_HIGH_SHIFT 12
++
++/**** bar10_orig register ****/
++/*
++ * Window size = 2 ^ (11 + win_size).
++ * Zero value: disable the window.
++ */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR10_ORIG_WIN_SIZE_MASK 0x00000007
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR10_ORIG_WIN_SIZE_SHIFT 0
++/* Reserved fields */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR10_ORIG_RSRVD_MASK 0x00000FF8
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR10_ORIG_RSRVD_SHIFT 3
++/*
++ * offset within the SRAM, in resolution of 4KB.
++ * Only offsets which are inside the boundaries of the SRAM bar are allowed
++ */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR10_ORIG_ADDR_HIGH_MASK 0xFFFFF000
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR10_ORIG_ADDR_HIGH_SHIFT 12
++
++/**** bar10_remap register ****/
++/* Reserved fields */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR10_REMAP_RSRVD_MASK 0x00000FFF
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR10_REMAP_RSRVD_SHIFT 0
++/* remapped address */
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR10_REMAP_ADDR_HIGH_MASK 0xFFFFF000
++#define PBS_LOW_LATENCY_SRAM_REMAP_BAR10_REMAP_ADDR_HIGH_SHIFT 12
++
++/**** cpu register ****/
++/* map transactions according to address decoding */
++#define PBS_TARGET_ID_ENFORCEMENT_CPU_NO_ENFORCEMENT_MASK 0x0000000F
++#define PBS_TARGET_ID_ENFORCEMENT_CPU_NO_ENFORCEMENT_SHIFT 0
++/* map transactions to pcie_0 */
++#define PBS_TARGET_ID_ENFORCEMENT_CPU_PCIE_0_MASK 0x000000F0
++#define PBS_TARGET_ID_ENFORCEMENT_CPU_PCIE_0_SHIFT 4
++/* map transactions to pcie_1 */
++#define PBS_TARGET_ID_ENFORCEMENT_CPU_PCIE_1_MASK 0x00000F00
++#define PBS_TARGET_ID_ENFORCEMENT_CPU_PCIE_1_SHIFT 8
++/* map transactions to pcie_2 */
++#define PBS_TARGET_ID_ENFORCEMENT_CPU_PCIE_2_MASK 0x0000F000
++#define PBS_TARGET_ID_ENFORCEMENT_CPU_PCIE_2_SHIFT 12
++/* map transactions to pcie_3 */
++#define PBS_TARGET_ID_ENFORCEMENT_CPU_PCIE_3_MASK 0x000F0000
++#define PBS_TARGET_ID_ENFORCEMENT_CPU_PCIE_3_SHIFT 16
++/* map transactions to pcie_4 */
++#define PBS_TARGET_ID_ENFORCEMENT_CPU_PCIE_4_MASK 0x00F00000
++#define PBS_TARGET_ID_ENFORCEMENT_CPU_PCIE_4_SHIFT 20
++/* map transactions to pcie_5 */
++#define PBS_TARGET_ID_ENFORCEMENT_CPU_PCIE_5_MASK 0x0F000000
++#define PBS_TARGET_ID_ENFORCEMENT_CPU_PCIE_5_SHIFT 24
++/* map transactions to dram */
++#define PBS_TARGET_ID_ENFORCEMENT_CPU_DRAM_MASK 0xF0000000
++#define PBS_TARGET_ID_ENFORCEMENT_CPU_DRAM_SHIFT 28
++
++/**** cpu_mask register ****/
++/* map transactions according to address decoding */
++#define PBS_TARGET_ID_ENFORCEMENT_CPU_MASK_NO_ENFORCEMENT_MASK 0x0000000F
++#define PBS_TARGET_ID_ENFORCEMENT_CPU_MASK_NO_ENFORCEMENT_SHIFT 0
++/* map transactions to pcie_0 */
++#define PBS_TARGET_ID_ENFORCEMENT_CPU_MASK_PCIE_0_MASK 0x000000F0
++#define PBS_TARGET_ID_ENFORCEMENT_CPU_MASK_PCIE_0_SHIFT 4
++/* map transactions to pcie_1 */
++#define PBS_TARGET_ID_ENFORCEMENT_CPU_MASK_PCIE_1_MASK 0x00000F00
++#define PBS_TARGET_ID_ENFORCEMENT_CPU_MASK_PCIE_1_SHIFT 8
++/* map transactions to pcie_2 */
++#define PBS_TARGET_ID_ENFORCEMENT_CPU_MASK_PCIE_2_MASK 0x0000F000
++#define PBS_TARGET_ID_ENFORCEMENT_CPU_MASK_PCIE_2_SHIFT 12
++/* map transactions to pcie_3 */
++#define PBS_TARGET_ID_ENFORCEMENT_CPU_MASK_PCIE_3_MASK 0x000F0000
++#define PBS_TARGET_ID_ENFORCEMENT_CPU_MASK_PCIE_3_SHIFT 16
++/* map transactions to pcie_4 */
++#define PBS_TARGET_ID_ENFORCEMENT_CPU_MASK_PCIE_4_MASK 0x00F00000
++#define PBS_TARGET_ID_ENFORCEMENT_CPU_MASK_PCIE_4_SHIFT 20
++/* map transactions to pcie_5 */
++#define PBS_TARGET_ID_ENFORCEMENT_CPU_MASK_PCIE_5_MASK 0x0F000000
++#define PBS_TARGET_ID_ENFORCEMENT_CPU_MASK_PCIE_5_SHIFT 24
++/* map transactions to dram */
++#define PBS_TARGET_ID_ENFORCEMENT_CPU_MASK_DRAM_MASK 0xF0000000
++#define PBS_TARGET_ID_ENFORCEMENT_CPU_MASK_DRAM_SHIFT 28
++
++/**** debug_nb register ****/
++/* map transactions according to address decoding */
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_NB_NO_ENFORCEMENT_MASK 0x0000000F
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_NB_NO_ENFORCEMENT_SHIFT 0
++/* map transactions to pcie_0 */
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_NB_PCIE_0_MASK 0x000000F0
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_NB_PCIE_0_SHIFT 4
++/* map transactions to pcie_1 */
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_NB_PCIE_1_MASK 0x00000F00
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_NB_PCIE_1_SHIFT 8
++/* map transactions to pcie_2 */
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_NB_PCIE_2_MASK 0x0000F000
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_NB_PCIE_2_SHIFT 12
++/* map transactions to pcie_3 */
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_NB_PCIE_3_MASK 0x000F0000
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_NB_PCIE_3_SHIFT 16
++/* map transactions to pcie_4 */
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_NB_PCIE_4_MASK 0x00F00000
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_NB_PCIE_4_SHIFT 20
++/* map transactions to pcie_5 */
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_NB_PCIE_5_MASK 0x0F000000
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_NB_PCIE_5_SHIFT 24
++/* map transactions to dram */
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_NB_DRAM_MASK 0xF0000000
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_NB_DRAM_SHIFT 28
++
++/**** debug_nb_mask register ****/
++/* map transactions according to address decoding */
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_NB_MASK_NO_ENFORCEMENT_MASK 0x0000000F
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_NB_MASK_NO_ENFORCEMENT_SHIFT 0
++/* map transactions to pcie_0 */
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_NB_MASK_PCIE_0_MASK 0x000000F0
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_NB_MASK_PCIE_0_SHIFT 4
++/* map transactions to pcie_1 */
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_NB_MASK_PCIE_1_MASK 0x00000F00
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_NB_MASK_PCIE_1_SHIFT 8
++/* map transactions to pcie_2 */
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_NB_MASK_PCIE_2_MASK 0x0000F000
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_NB_MASK_PCIE_2_SHIFT 12
++/* map transactions to pcie_3 */
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_NB_MASK_PCIE_3_MASK 0x000F0000
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_NB_MASK_PCIE_3_SHIFT 16
++/* map transactions to pcie_4 */
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_NB_MASK_PCIE_4_MASK 0x00F00000
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_NB_MASK_PCIE_4_SHIFT 20
++/* map transactions to pcie_5 */
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_NB_MASK_PCIE_5_MASK 0x0F000000
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_NB_MASK_PCIE_5_SHIFT 24
++/* map transactions to dram */
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_NB_MASK_DRAM_MASK 0xF0000000
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_NB_MASK_DRAM_SHIFT 28
++
++/**** debug_sb register ****/
++/* map transactions according to address decoding */
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_SB_NO_ENFORCEMENT_MASK 0x0000000F
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_SB_NO_ENFORCEMENT_SHIFT 0
++/* map transactions to pcie_0 */
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_SB_PCIE_0_MASK 0x000000F0
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_SB_PCIE_0_SHIFT 4
++/* map transactions to pcie_1 */
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_SB_PCIE_1_MASK 0x00000F00
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_SB_PCIE_1_SHIFT 8
++/* map transactions to pcie_2 */
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_SB_PCIE_2_MASK 0x0000F000
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_SB_PCIE_2_SHIFT 12
++/* map transactions to pcie_3 */
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_SB_PCIE_3_MASK 0x000F0000
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_SB_PCIE_3_SHIFT 16
++/* map transactions to pcie_4 */
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_SB_PCIE_4_MASK 0x00F00000
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_SB_PCIE_4_SHIFT 20
++/* map transactions to pcie_5 */
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_SB_PCIE_5_MASK 0x0F000000
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_SB_PCIE_5_SHIFT 24
++/* map transactions to dram */
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_SB_DRAM_MASK 0xF0000000
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_SB_DRAM_SHIFT 28
++
++/**** debug_sb_mask register ****/
++/* map transactions according to address decoding */
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_SB_MASK_NO_ENFORCEMENT_MASK 0x0000000F
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_SB_MASK_NO_ENFORCEMENT_SHIFT 0
++/* map transactions to pcie_0 */
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_SB_MASK_PCIE_0_MASK 0x000000F0
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_SB_MASK_PCIE_0_SHIFT 4
++/* map transactions to pcie_1 */
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_SB_MASK_PCIE_1_MASK 0x00000F00
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_SB_MASK_PCIE_1_SHIFT 8
++/* map transactions to pcie_2 */
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_SB_MASK_PCIE_2_MASK 0x0000F000
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_SB_MASK_PCIE_2_SHIFT 12
++/* map transactions to pcie_3 */
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_SB_MASK_PCIE_3_MASK 0x000F0000
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_SB_MASK_PCIE_3_SHIFT 16
++/* map transactions to pcie_4 */
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_SB_MASK_PCIE_4_MASK 0x00F00000
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_SB_MASK_PCIE_4_SHIFT 20
++/* map transactions to pcie_5 */
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_SB_MASK_PCIE_5_MASK 0x0F000000
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_SB_MASK_PCIE_5_SHIFT 24
++/* map transactions to dram */
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_SB_MASK_DRAM_MASK 0xF0000000
++#define PBS_TARGET_ID_ENFORCEMENT_DEBUG_SB_MASK_DRAM_SHIFT 28
++
++/**** eth_0 register ****/
++/* map transactions according to address decoding */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_0_NO_ENFORCEMENT_MASK 0x0000000F
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_0_NO_ENFORCEMENT_SHIFT 0
++/* map transactions to pcie_0 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_0_PCIE_0_MASK 0x000000F0
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_0_PCIE_0_SHIFT 4
++/* map transactions to pcie_1 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_0_PCIE_1_MASK 0x00000F00
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_0_PCIE_1_SHIFT 8
++/* map transactions to pcie_2 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_0_PCIE_2_MASK 0x0000F000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_0_PCIE_2_SHIFT 12
++/* map transactions to pcie_3 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_0_PCIE_3_MASK 0x000F0000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_0_PCIE_3_SHIFT 16
++/* map transactions to pcie_4 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_0_PCIE_4_MASK 0x00F00000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_0_PCIE_4_SHIFT 20
++/* map transactions to pcie_5 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_0_PCIE_5_MASK 0x0F000000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_0_PCIE_5_SHIFT 24
++/* map transactions to dram */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_0_DRAM_MASK 0xF0000000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_0_DRAM_SHIFT 28
++
++/**** eth_0_mask register ****/
++/* map transactions according to address decoding */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_0_MASK_NO_ENFORCEMENT_MASK 0x0000000F
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_0_MASK_NO_ENFORCEMENT_SHIFT 0
++/* map transactions to pcie_0 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_0_MASK_PCIE_0_MASK 0x000000F0
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_0_MASK_PCIE_0_SHIFT 4
++/* map transactions to pcie_1 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_0_MASK_PCIE_1_MASK 0x00000F00
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_0_MASK_PCIE_1_SHIFT 8
++/* map transactions to pcie_2 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_0_MASK_PCIE_2_MASK 0x0000F000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_0_MASK_PCIE_2_SHIFT 12
++/* map transactions to pcie_3 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_0_MASK_PCIE_3_MASK 0x000F0000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_0_MASK_PCIE_3_SHIFT 16
++/* map transactions to pcie_4 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_0_MASK_PCIE_4_MASK 0x00F00000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_0_MASK_PCIE_4_SHIFT 20
++/* map transactions to pcie_5 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_0_MASK_PCIE_5_MASK 0x0F000000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_0_MASK_PCIE_5_SHIFT 24
++/* map transactions to dram */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_0_MASK_DRAM_MASK 0xF0000000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_0_MASK_DRAM_SHIFT 28
++
++/**** eth_1 register ****/
++/* map transactions according to address decoding */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_1_NO_ENFORCEMENT_MASK 0x0000000F
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_1_NO_ENFORCEMENT_SHIFT 0
++/* map transactions to pcie_0 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_1_PCIE_0_MASK 0x000000F0
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_1_PCIE_0_SHIFT 4
++/* map transactions to pcie_1 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_1_PCIE_1_MASK 0x00000F00
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_1_PCIE_1_SHIFT 8
++/* map transactions to pcie_2 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_1_PCIE_2_MASK 0x0000F000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_1_PCIE_2_SHIFT 12
++/* map transactions to pcie_3 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_1_PCIE_3_MASK 0x000F0000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_1_PCIE_3_SHIFT 16
++/* map transactions to pcie_4 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_1_PCIE_4_MASK 0x00F00000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_1_PCIE_4_SHIFT 20
++/* map transactions to pcie_5 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_1_PCIE_5_MASK 0x0F000000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_1_PCIE_5_SHIFT 24
++/* map transactions to dram */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_1_DRAM_MASK 0xF0000000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_1_DRAM_SHIFT 28
++
++/**** eth_1_mask register ****/
++/* map transactions according to address decoding */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_1_MASK_NO_ENFORCEMENT_MASK 0x0000000F
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_1_MASK_NO_ENFORCEMENT_SHIFT 0
++/* map transactions to pcie_0 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_1_MASK_PCIE_0_MASK 0x000000F0
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_1_MASK_PCIE_0_SHIFT 4
++/* map transactions to pcie_1 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_1_MASK_PCIE_1_MASK 0x00000F00
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_1_MASK_PCIE_1_SHIFT 8
++/* map transactions to pcie_2 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_1_MASK_PCIE_2_MASK 0x0000F000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_1_MASK_PCIE_2_SHIFT 12
++/* map transactions to pcie_3 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_1_MASK_PCIE_3_MASK 0x000F0000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_1_MASK_PCIE_3_SHIFT 16
++/* map transactions to pcie_4 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_1_MASK_PCIE_4_MASK 0x00F00000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_1_MASK_PCIE_4_SHIFT 20
++/* map transactions to pcie_5 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_1_MASK_PCIE_5_MASK 0x0F000000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_1_MASK_PCIE_5_SHIFT 24
++/* map transactions to dram */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_1_MASK_DRAM_MASK 0xF0000000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_1_MASK_DRAM_SHIFT 28
++
++/**** eth_2 register ****/
++/* map transactions according to address decoding */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_2_NO_ENFORCEMENT_MASK 0x0000000F
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_2_NO_ENFORCEMENT_SHIFT 0
++/* map transactions to pcie_0 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_2_PCIE_0_MASK 0x000000F0
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_2_PCIE_0_SHIFT 4
++/* map transactions to pcie_1 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_2_PCIE_1_MASK 0x00000F00
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_2_PCIE_1_SHIFT 8
++/* map transactions to pcie_2 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_2_PCIE_2_MASK 0x0000F000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_2_PCIE_2_SHIFT 12
++/* map transactions to pcie_3 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_2_PCIE_3_MASK 0x000F0000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_2_PCIE_3_SHIFT 16
++/* map transactions to pcie_4 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_2_PCIE_4_MASK 0x00F00000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_2_PCIE_4_SHIFT 20
++/* map transactions to pcie_5 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_2_PCIE_5_MASK 0x0F000000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_2_PCIE_5_SHIFT 24
++/* map transactions to dram */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_2_DRAM_MASK 0xF0000000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_2_DRAM_SHIFT 28
++
++/**** eth_2_mask register ****/
++/* map transactions according to address decoding */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_2_MASK_NO_ENFORCEMENT_MASK 0x0000000F
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_2_MASK_NO_ENFORCEMENT_SHIFT 0
++/* map transactions to pcie_0 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_2_MASK_PCIE_0_MASK 0x000000F0
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_2_MASK_PCIE_0_SHIFT 4
++/* map transactions to pcie_1 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_2_MASK_PCIE_1_MASK 0x00000F00
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_2_MASK_PCIE_1_SHIFT 8
++/* map transactions to pcie_2 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_2_MASK_PCIE_2_MASK 0x0000F000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_2_MASK_PCIE_2_SHIFT 12
++/* map transactions to pcie_3 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_2_MASK_PCIE_3_MASK 0x000F0000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_2_MASK_PCIE_3_SHIFT 16
++/* map transactions to pcie_4 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_2_MASK_PCIE_4_MASK 0x00F00000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_2_MASK_PCIE_4_SHIFT 20
++/* map transactions to pcie_5 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_2_MASK_PCIE_5_MASK 0x0F000000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_2_MASK_PCIE_5_SHIFT 24
++/* map transactions to dram */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_2_MASK_DRAM_MASK 0xF0000000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_2_MASK_DRAM_SHIFT 28
++
++/**** eth_3 register ****/
++/* map transactions according to address decoding */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_3_NO_ENFORCEMENT_MASK 0x0000000F
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_3_NO_ENFORCEMENT_SHIFT 0
++/* map transactions to pcie_0 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_3_PCIE_0_MASK 0x000000F0
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_3_PCIE_0_SHIFT 4
++/* map transactions to pcie_1 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_3_PCIE_1_MASK 0x00000F00
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_3_PCIE_1_SHIFT 8
++/* map transactions to pcie_2 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_3_PCIE_2_MASK 0x0000F000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_3_PCIE_2_SHIFT 12
++/* map transactions to pcie_3 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_3_PCIE_3_MASK 0x000F0000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_3_PCIE_3_SHIFT 16
++/* map transactions to pcie_4 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_3_PCIE_4_MASK 0x00F00000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_3_PCIE_4_SHIFT 20
++/* map transactions to pcie_5 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_3_PCIE_5_MASK 0x0F000000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_3_PCIE_5_SHIFT 24
++/* map transactions to dram */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_3_DRAM_MASK 0xF0000000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_3_DRAM_SHIFT 28
++
++/**** eth_3_mask register ****/
++/* map transactions according to address decoding */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_3_MASK_NO_ENFORCEMENT_MASK 0x0000000F
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_3_MASK_NO_ENFORCEMENT_SHIFT 0
++/* map transactions to pcie_0 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_3_MASK_PCIE_0_MASK 0x000000F0
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_3_MASK_PCIE_0_SHIFT 4
++/* map transactions to pcie_1 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_3_MASK_PCIE_1_MASK 0x00000F00
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_3_MASK_PCIE_1_SHIFT 8
++/* map transactions to pcie_2 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_3_MASK_PCIE_2_MASK 0x0000F000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_3_MASK_PCIE_2_SHIFT 12
++/* map transactions to pcie_3 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_3_MASK_PCIE_3_MASK 0x000F0000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_3_MASK_PCIE_3_SHIFT 16
++/* map transactions to pcie_4 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_3_MASK_PCIE_4_MASK 0x00F00000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_3_MASK_PCIE_4_SHIFT 20
++/* map transactions to pcie_5 */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_3_MASK_PCIE_5_MASK 0x0F000000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_3_MASK_PCIE_5_SHIFT 24
++/* map transactions to dram */
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_3_MASK_DRAM_MASK 0xF0000000
++#define PBS_TARGET_ID_ENFORCEMENT_ETH_3_MASK_DRAM_SHIFT 28
++
++/**** sata_0 register ****/
++/* map transactions according to address decoding */
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_0_NO_ENFORCEMENT_MASK 0x0000000F
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_0_NO_ENFORCEMENT_SHIFT 0
++/* map transactions to pcie_0 */
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_0_PCIE_0_MASK 0x000000F0
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_0_PCIE_0_SHIFT 4
++/* map transactions to pcie_1 */
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_0_PCIE_1_MASK 0x00000F00
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_0_PCIE_1_SHIFT 8
++/* map transactions to pcie_2 */
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_0_PCIE_2_MASK 0x0000F000
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_0_PCIE_2_SHIFT 12
++/* map transactions to pcie_3 */
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_0_PCIE_3_MASK 0x000F0000
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_0_PCIE_3_SHIFT 16
++/* map transactions to pcie_4 */
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_0_PCIE_4_MASK 0x00F00000
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_0_PCIE_4_SHIFT 20
++/* map transactions to pcie_5 */
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_0_PCIE_5_MASK 0x0F000000
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_0_PCIE_5_SHIFT 24
++/* map transactions to dram */
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_0_DRAM_MASK 0xF0000000
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_0_DRAM_SHIFT 28
++
++/**** sata_0_mask register ****/
++/* map transactions according to address decoding */
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_0_MASK_NO_ENFORCEMENT_MASK 0x0000000F
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_0_MASK_NO_ENFORCEMENT_SHIFT 0
++/* map transactions to pcie_0 */
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_0_MASK_PCIE_0_MASK 0x000000F0
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_0_MASK_PCIE_0_SHIFT 4
++/* map transactions to pcie_1 */
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_0_MASK_PCIE_1_MASK 0x00000F00
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_0_MASK_PCIE_1_SHIFT 8
++/* map transactions to pcie_2 */
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_0_MASK_PCIE_2_MASK 0x0000F000
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_0_MASK_PCIE_2_SHIFT 12
++/* map transactions to pcie_3 */
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_0_MASK_PCIE_3_MASK 0x000F0000
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_0_MASK_PCIE_3_SHIFT 16
++/* map transactions to pcie_4 */
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_0_MASK_PCIE_4_MASK 0x00F00000
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_0_MASK_PCIE_4_SHIFT 20
++/* map transactions to pcie_5 */
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_0_MASK_PCIE_5_MASK 0x0F000000
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_0_MASK_PCIE_5_SHIFT 24
++/* map transactions to dram */
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_0_MASK_DRAM_MASK 0xF0000000
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_0_MASK_DRAM_SHIFT 28
++
++/**** sata_1 register ****/
++/* map transactions according to address decoding */
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_1_NO_ENFORCEMENT_MASK 0x0000000F
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_1_NO_ENFORCEMENT_SHIFT 0
++/* map transactions to pcie_0 */
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_1_PCIE_0_MASK 0x000000F0
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_1_PCIE_0_SHIFT 4
++/* map transactions to pcie_1 */
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_1_PCIE_1_MASK 0x00000F00
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_1_PCIE_1_SHIFT 8
++/* map transactions to pcie_2 */
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_1_PCIE_2_MASK 0x0000F000
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_1_PCIE_2_SHIFT 12
++/* map transactions to pcie_3 */
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_1_PCIE_3_MASK 0x000F0000
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_1_PCIE_3_SHIFT 16
++/* map transactions to pcie_4 */
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_1_PCIE_4_MASK 0x00F00000
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_1_PCIE_4_SHIFT 20
++/* map transactions to pcie_5 */
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_1_PCIE_5_MASK 0x0F000000
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_1_PCIE_5_SHIFT 24
++/* map transactions to dram */
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_1_DRAM_MASK 0xF0000000
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_1_DRAM_SHIFT 28
++
++/**** sata_1_mask register ****/
++/* map transactions according to address decoding */
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_1_MASK_NO_ENFORCEMENT_MASK 0x0000000F
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_1_MASK_NO_ENFORCEMENT_SHIFT 0
++/* map transactions to pcie_0 */
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_1_MASK_PCIE_0_MASK 0x000000F0
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_1_MASK_PCIE_0_SHIFT 4
++/* map transactions to pcie_1 */
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_1_MASK_PCIE_1_MASK 0x00000F00
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_1_MASK_PCIE_1_SHIFT 8
++/* map transactions to pcie_2 */
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_1_MASK_PCIE_2_MASK 0x0000F000
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_1_MASK_PCIE_2_SHIFT 12
++/* map transactions to pcie_3 */
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_1_MASK_PCIE_3_MASK 0x000F0000
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_1_MASK_PCIE_3_SHIFT 16
++/* map transactions to pcie_4 */
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_1_MASK_PCIE_4_MASK 0x00F00000
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_1_MASK_PCIE_4_SHIFT 20
++/* map transactions to pcie_5 */
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_1_MASK_PCIE_5_MASK 0x0F000000
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_1_MASK_PCIE_5_SHIFT 24
++/* map transactions to dram */
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_1_MASK_DRAM_MASK 0xF0000000
++#define PBS_TARGET_ID_ENFORCEMENT_SATA_1_MASK_DRAM_SHIFT 28
++
++/**** crypto_0 register ****/
++/* map transactions according to address decoding */
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_0_NO_ENFORCEMENT_MASK 0x0000000F
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_0_NO_ENFORCEMENT_SHIFT 0
++/* map transactions to pcie_0 */
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_0_PCIE_0_MASK 0x000000F0
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_0_PCIE_0_SHIFT 4
++/* map transactions to pcie_1 */
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_0_PCIE_1_MASK 0x00000F00
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_0_PCIE_1_SHIFT 8
++/* map transactions to pcie_2 */
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_0_PCIE_2_MASK 0x0000F000
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_0_PCIE_2_SHIFT 12
++/* map transactions to pcie_3 */
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_0_PCIE_3_MASK 0x000F0000
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_0_PCIE_3_SHIFT 16
++/* map transactions to pcie_4 */
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_0_PCIE_4_MASK 0x00F00000
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_0_PCIE_4_SHIFT 20
++/* map transactions to pcie_5 */
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_0_PCIE_5_MASK 0x0F000000
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_0_PCIE_5_SHIFT 24
++/* map transactions to dram */
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_0_DRAM_MASK 0xF0000000
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_0_DRAM_SHIFT 28
++
++/**** crypto_0_mask register ****/
++/* map transactions according to address decoding */
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_0_MASK_NO_ENFORCEMENT_MASK 0x0000000F
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_0_MASK_NO_ENFORCEMENT_SHIFT 0
++/* map transactions to pcie_0 */
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_0_MASK_PCIE_0_MASK 0x000000F0
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_0_MASK_PCIE_0_SHIFT 4
++/* map transactions to pcie_1 */
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_0_MASK_PCIE_1_MASK 0x00000F00
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_0_MASK_PCIE_1_SHIFT 8
++/* map transactions to pcie_2 */
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_0_MASK_PCIE_2_MASK 0x0000F000
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_0_MASK_PCIE_2_SHIFT 12
++/* map transactions to pcie_3 */
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_0_MASK_PCIE_3_MASK 0x000F0000
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_0_MASK_PCIE_3_SHIFT 16
++/* map transactions to pcie_4 */
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_0_MASK_PCIE_4_MASK 0x00F00000
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_0_MASK_PCIE_4_SHIFT 20
++/* map transactions to pcie_5 */
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_0_MASK_PCIE_5_MASK 0x0F000000
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_0_MASK_PCIE_5_SHIFT 24
++/* map transactions to dram */
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_0_MASK_DRAM_MASK 0xF0000000
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_0_MASK_DRAM_SHIFT 28
++
++/**** crypto_1 register ****/
++/* map transactions according to address decoding */
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_1_NO_ENFORCEMENT_MASK 0x0000000F
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_1_NO_ENFORCEMENT_SHIFT 0
++/* map transactions to pcie_0 */
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_1_PCIE_0_MASK 0x000000F0
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_1_PCIE_0_SHIFT 4
++/* map transactions to pcie_1 */
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_1_PCIE_1_MASK 0x00000F00
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_1_PCIE_1_SHIFT 8
++/* map transactions to pcie_2 */
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_1_PCIE_2_MASK 0x0000F000
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_1_PCIE_2_SHIFT 12
++/* map transactions to pcie_3 */
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_1_PCIE_3_MASK 0x000F0000
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_1_PCIE_3_SHIFT 16
++/* map transactions to pcie_4 */
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_1_PCIE_4_MASK 0x00F00000
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_1_PCIE_4_SHIFT 20
++/* map transactions to pcie_5 */
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_1_PCIE_5_MASK 0x0F000000
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_1_PCIE_5_SHIFT 24
++/* map transactions to dram */
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_1_DRAM_MASK 0xF0000000
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_1_DRAM_SHIFT 28
++
++/**** crypto_1_mask register ****/
++/* map transactions according to address decoding */
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_1_MASK_NO_ENFORCEMENT_MASK 0x0000000F
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_1_MASK_NO_ENFORCEMENT_SHIFT 0
++/* map transactions to pcie_0 */
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_1_MASK_PCIE_0_MASK 0x000000F0
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_1_MASK_PCIE_0_SHIFT 4
++/* map transactions to pcie_1 */
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_1_MASK_PCIE_1_MASK 0x00000F00
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_1_MASK_PCIE_1_SHIFT 8
++/* map transactions to pcie_2 */
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_1_MASK_PCIE_2_MASK 0x0000F000
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_1_MASK_PCIE_2_SHIFT 12
++/* map transactions to pcie_3 */
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_1_MASK_PCIE_3_MASK 0x000F0000
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_1_MASK_PCIE_3_SHIFT 16
++/* map transactions to pcie_4 */
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_1_MASK_PCIE_4_MASK 0x00F00000
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_1_MASK_PCIE_4_SHIFT 20
++/* map transactions to pcie_5 */
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_1_MASK_PCIE_5_MASK 0x0F000000
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_1_MASK_PCIE_5_SHIFT 24
++/* map transactions to dram */
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_1_MASK_DRAM_MASK 0xF0000000
++#define PBS_TARGET_ID_ENFORCEMENT_CRYPTO_1_MASK_DRAM_SHIFT 28
++
++/**** pcie_0 register ****/
++/* map transactions according to address decoding */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_0_NO_ENFORCEMENT_MASK 0x0000000F
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_0_NO_ENFORCEMENT_SHIFT 0
++/* map transactions to pcie_0 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_0_PCIE_0_MASK 0x000000F0
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_0_PCIE_0_SHIFT 4
++/* map transactions to pcie_1 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_0_PCIE_1_MASK 0x00000F00
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_0_PCIE_1_SHIFT 8
++/* map transactions to pcie_2 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_0_PCIE_2_MASK 0x0000F000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_0_PCIE_2_SHIFT 12
++/* map transactions to pcie_3 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_0_PCIE_3_MASK 0x000F0000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_0_PCIE_3_SHIFT 16
++/* map transactions to pcie_4 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_0_PCIE_4_MASK 0x00F00000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_0_PCIE_4_SHIFT 20
++/* map transactions to pcie_5 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_0_PCIE_5_MASK 0x0F000000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_0_PCIE_5_SHIFT 24
++/* map transactions to dram */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_0_DRAM_MASK 0xF0000000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_0_DRAM_SHIFT 28
++
++/**** pcie_0_mask register ****/
++/* map transactions according to address decoding */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_0_MASK_NO_ENFORCEMENT_MASK 0x0000000F
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_0_MASK_NO_ENFORCEMENT_SHIFT 0
++/* map transactions to pcie_0 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_0_MASK_PCIE_0_MASK 0x000000F0
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_0_MASK_PCIE_0_SHIFT 4
++/* map transactions to pcie_1 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_0_MASK_PCIE_1_MASK 0x00000F00
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_0_MASK_PCIE_1_SHIFT 8
++/* map transactions to pcie_2 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_0_MASK_PCIE_2_MASK 0x0000F000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_0_MASK_PCIE_2_SHIFT 12
++/* map transactions to pcie_3 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_0_MASK_PCIE_3_MASK 0x000F0000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_0_MASK_PCIE_3_SHIFT 16
++/* map transactions to pcie_4 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_0_MASK_PCIE_4_MASK 0x00F00000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_0_MASK_PCIE_4_SHIFT 20
++/* map transactions to pcie_5 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_0_MASK_PCIE_5_MASK 0x0F000000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_0_MASK_PCIE_5_SHIFT 24
++/* map transactions to dram */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_0_MASK_DRAM_MASK 0xF0000000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_0_MASK_DRAM_SHIFT 28
++
++/**** pcie_1 register ****/
++/* map transactions according to address decoding */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_1_NO_ENFORCEMENT_MASK 0x0000000F
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_1_NO_ENFORCEMENT_SHIFT 0
++/* map transactions to pcie_0 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_1_PCIE_0_MASK 0x000000F0
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_1_PCIE_0_SHIFT 4
++/* map transactions to pcie_1 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_1_PCIE_1_MASK 0x00000F00
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_1_PCIE_1_SHIFT 8
++/* map transactions to pcie_2 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_1_PCIE_2_MASK 0x0000F000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_1_PCIE_2_SHIFT 12
++/* map transactions to pcie_3 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_1_PCIE_3_MASK 0x000F0000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_1_PCIE_3_SHIFT 16
++/* map transactions to pcie_4 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_1_PCIE_4_MASK 0x00F00000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_1_PCIE_4_SHIFT 20
++/* map transactions to pcie_5 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_1_PCIE_5_MASK 0x0F000000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_1_PCIE_5_SHIFT 24
++/* map transactions to dram */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_1_DRAM_MASK 0xF0000000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_1_DRAM_SHIFT 28
++
++/**** pcie_1_mask register ****/
++/* map transactions according to address decoding */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_1_MASK_NO_ENFORCEMENT_MASK 0x0000000F
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_1_MASK_NO_ENFORCEMENT_SHIFT 0
++/* map transactions to pcie_0 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_1_MASK_PCIE_0_MASK 0x000000F0
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_1_MASK_PCIE_0_SHIFT 4
++/* map transactions to pcie_1 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_1_MASK_PCIE_1_MASK 0x00000F00
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_1_MASK_PCIE_1_SHIFT 8
++/* map transactions to pcie_2 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_1_MASK_PCIE_2_MASK 0x0000F000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_1_MASK_PCIE_2_SHIFT 12
++/* map transactions to pcie_3 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_1_MASK_PCIE_3_MASK 0x000F0000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_1_MASK_PCIE_3_SHIFT 16
++/* map transactions to pcie_4 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_1_MASK_PCIE_4_MASK 0x00F00000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_1_MASK_PCIE_4_SHIFT 20
++/* map transactions to pcie_5 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_1_MASK_PCIE_5_MASK 0x0F000000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_1_MASK_PCIE_5_SHIFT 24
++/* map transactions to dram */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_1_MASK_DRAM_MASK 0xF0000000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_1_MASK_DRAM_SHIFT 28
++
++/**** pcie_2 register ****/
++/* map transactions according to address decoding */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_2_NO_ENFORCEMENT_MASK 0x0000000F
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_2_NO_ENFORCEMENT_SHIFT 0
++/* map transactions to pcie_0 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_2_PCIE_0_MASK 0x000000F0
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_2_PCIE_0_SHIFT 4
++/* map transactions to pcie_1 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_2_PCIE_1_MASK 0x00000F00
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_2_PCIE_1_SHIFT 8
++/* map transactions to pcie_2 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_2_PCIE_2_MASK 0x0000F000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_2_PCIE_2_SHIFT 12
++/* map transactions to pcie_3 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_2_PCIE_3_MASK 0x000F0000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_2_PCIE_3_SHIFT 16
++/* map transactions to pcie_4 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_2_PCIE_4_MASK 0x00F00000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_2_PCIE_4_SHIFT 20
++/* map transactions to pcie_5 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_2_PCIE_5_MASK 0x0F000000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_2_PCIE_5_SHIFT 24
++/* map transactions to dram */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_2_DRAM_MASK 0xF0000000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_2_DRAM_SHIFT 28
++
++/**** pcie_2_mask register ****/
++/* map transactions according to address decoding */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_2_MASK_NO_ENFORCEMENT_MASK 0x0000000F
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_2_MASK_NO_ENFORCEMENT_SHIFT 0
++/* map transactions to pcie_0 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_2_MASK_PCIE_0_MASK 0x000000F0
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_2_MASK_PCIE_0_SHIFT 4
++/* map transactions to pcie_1 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_2_MASK_PCIE_1_MASK 0x00000F00
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_2_MASK_PCIE_1_SHIFT 8
++/* map transactions to pcie_2 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_2_MASK_PCIE_2_MASK 0x0000F000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_2_MASK_PCIE_2_SHIFT 12
++/* map transactions to pcie_3 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_2_MASK_PCIE_3_MASK 0x000F0000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_2_MASK_PCIE_3_SHIFT 16
++/* map transactions to pcie_4 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_2_MASK_PCIE_4_MASK 0x00F00000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_2_MASK_PCIE_4_SHIFT 20
++/* map transactions to pcie_5 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_2_MASK_PCIE_5_MASK 0x0F000000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_2_MASK_PCIE_5_SHIFT 24
++/* map transactions to dram */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_2_MASK_DRAM_MASK 0xF0000000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_2_MASK_DRAM_SHIFT 28
++
++/**** pcie_3 register ****/
++/* map transactions according to address decoding */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_3_NO_ENFORCEMENT_MASK 0x0000000F
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_3_NO_ENFORCEMENT_SHIFT 0
++/* map transactions to pcie_0 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_3_PCIE_0_MASK 0x000000F0
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_3_PCIE_0_SHIFT 4
++/* map transactions to pcie_1 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_3_PCIE_1_MASK 0x00000F00
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_3_PCIE_1_SHIFT 8
++/* map transactions to pcie_2 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_3_PCIE_2_MASK 0x0000F000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_3_PCIE_2_SHIFT 12
++/* map transactions to pcie_3 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_3_PCIE_3_MASK 0x000F0000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_3_PCIE_3_SHIFT 16
++/* map transactions to pcie_4 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_3_PCIE_4_MASK 0x00F00000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_3_PCIE_4_SHIFT 20
++/* map transactions to pcie_5 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_3_PCIE_5_MASK 0x0F000000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_3_PCIE_5_SHIFT 24
++/* map transactions to dram */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_3_DRAM_MASK 0xF0000000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_3_DRAM_SHIFT 28
++
++/**** pcie_3_mask register ****/
++/* map transactions according to address decoding */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_3_MASK_NO_ENFORCEMENT_MASK 0x0000000F
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_3_MASK_NO_ENFORCEMENT_SHIFT 0
++/* map transactions to pcie_0 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_3_MASK_PCIE_0_MASK 0x000000F0
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_3_MASK_PCIE_0_SHIFT 4
++/* map transactions to pcie_1 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_3_MASK_PCIE_1_MASK 0x00000F00
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_3_MASK_PCIE_1_SHIFT 8
++/* map transactions to pcie_2 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_3_MASK_PCIE_2_MASK 0x0000F000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_3_MASK_PCIE_2_SHIFT 12
++/* map transactions to pcie_3 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_3_MASK_PCIE_3_MASK 0x000F0000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_3_MASK_PCIE_3_SHIFT 16
++/* map transactions to pcie_4 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_3_MASK_PCIE_4_MASK 0x00F00000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_3_MASK_PCIE_4_SHIFT 20
++/* map transactions to pcie_5 */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_3_MASK_PCIE_5_MASK 0x0F000000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_3_MASK_PCIE_5_SHIFT 24
++/* map transactions to dram */
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_3_MASK_DRAM_MASK 0xF0000000
++#define PBS_TARGET_ID_ENFORCEMENT_PCIE_3_MASK_DRAM_SHIFT 28
++
++/**** latch register ****/
++/*
++ * Software clears this bit before any bar update, and set it after all bars
++ * updated.
++ */
++#define PBS_TARGET_ID_ENFORCEMENT_LATCH_ENABLE (1 << 0)
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* __AL_HAL_PBS_REGS_H__ */
++
++/** @} end of ... group */
++
++
+diff --git a/drivers/thermal/alpine/al_hal_pbs_utils.c b/drivers/thermal/alpine/al_hal_pbs_utils.c
+new file mode 100644
+index 000000000..135e56368
+--- /dev/null
++++ b/drivers/thermal/alpine/al_hal_pbs_utils.c
+@@ -0,0 +1,107 @@
++/*
++ * Copyright 2016, Amazon.com, Inc. or its affiliates. All Rights Reserved
++ */
++
++#include "al_hal_pbs_utils.h"
++#include "al_hal_reg_utils.h"
++
++/**************************************************************************************************/
++/**************************************************************************************************/
++unsigned int al_pbs_dev_id_get(
++	void __iomem *pbs_regs)
++{
++	struct al_pbs_regs __iomem *regs = (struct al_pbs_regs __iomem *)pbs_regs;
++
++	return (al_reg_read32(&regs->unit.chip_id) & PBS_UNIT_CHIP_ID_DEV_ID_MASK) >>
++		PBS_UNIT_CHIP_ID_DEV_ID_SHIFT;
++}
++
++/**************************************************************************************************/
++/**************************************************************************************************/
++unsigned int al_pbs_dev_rev_id_get(
++	void __iomem *pbs_regs)
++{
++	struct al_pbs_regs __iomem *regs = (struct al_pbs_regs __iomem *)pbs_regs;
++
++	return (al_reg_read32(&regs->unit.chip_id) & PBS_UNIT_CHIP_ID_DEV_REV_ID_MASK) >>
++		PBS_UNIT_CHIP_ID_DEV_REV_ID_SHIFT;
++}
++
++/**************************************************************************************************/
++/**************************************************************************************************/
++void al_pbs_axi_timeout_set(
++	void __iomem	*pbs_regs,
++	unsigned int	num_cyc,
++	unsigned int	num_cyc_spi)
++{
++	struct al_pbs_regs __iomem *regs = (struct al_pbs_regs __iomem *)pbs_regs;
++	unsigned int dev_id = al_pbs_dev_id_get(pbs_regs);
++	uint16_t num_cyc_hi = num_cyc >> 16;
++	uint16_t num_cyc_low = num_cyc & 0xffff;
++	uint16_t num_cyc_spi_hi = num_cyc_spi >> 24;
++	uint16_t num_cyc_spi_med = (num_cyc_spi >> 16) & 0xff;
++	uint16_t num_cyc_spi_low = num_cyc_spi & 0xffff;
++
++	if (dev_id == PBS_UNIT_CHIP_ID_DEV_ID_ALPINE_V1) {
++		al_reg_write32(&regs->unit.cfg_axi_conf_3, num_cyc);
++		return;
++	}
++
++	al_assert(num_cyc_spi_low == num_cyc_low);
++	al_assert((num_cyc_hi & (PBS_UNIT_CFG_AXI_CONF_3_TIMEOUT_HI_MASK >>
++			PBS_UNIT_CFG_AXI_CONF_3_TIMEOUT_HI_SHIFT)) == num_cyc_hi);
++	al_assert((num_cyc_low & (PBS_UNIT_CFG_AXI_CONF_3_TIMEOUT_LOW_MASK >>
++			PBS_UNIT_CFG_AXI_CONF_3_TIMEOUT_LOW_SHIFT)) == num_cyc_low);
++	al_assert((num_cyc_spi_hi & (PBS_UNIT_CFG_AXI_CONF_3_TIMEOUT_SPI_HI_MASK >>
++			PBS_UNIT_CFG_AXI_CONF_3_TIMEOUT_SPI_HI_SHIFT)) == num_cyc_spi_hi);
++	al_assert(num_cyc_spi_med == 0);
++
++	al_reg_write32_masked(
++		&regs->unit.cfg_axi_conf_3,
++		PBS_UNIT_CFG_AXI_CONF_3_TIMEOUT_LOW_MASK |
++		PBS_UNIT_CFG_AXI_CONF_3_TIMEOUT_HI_MASK |
++		PBS_UNIT_CFG_AXI_CONF_3_TIMEOUT_SPI_HI_MASK,
++		(num_cyc_low << PBS_UNIT_CFG_AXI_CONF_3_TIMEOUT_LOW_SHIFT) |
++		(num_cyc_hi << PBS_UNIT_CFG_AXI_CONF_3_TIMEOUT_HI_SHIFT) |
++		(num_cyc_spi_hi << PBS_UNIT_CFG_AXI_CONF_3_TIMEOUT_SPI_HI_SHIFT));
++}
++
++/**************************************************************************************************/
++/**************************************************************************************************/
++void al_pbs_winit_access_en(
++	void __iomem	*pbs_regs,
++	al_bool		en)
++{
++	struct al_pbs_regs __iomem *regs = (struct al_pbs_regs __iomem *)pbs_regs;
++
++	al_reg_write32_masked(
++		&regs->unit.winit_cntl,
++		PBS_UNIT_WINIT_CNTL_ENABLE_WINIT_REGS_ACCESS,
++		en ? PBS_UNIT_WINIT_CNTL_ENABLE_WINIT_REGS_ACCESS : 0);
++}
++
++/**************************************************************************************************/
++/**************************************************************************************************/
++void al_pbs_apb_mem_config_set(
++	void __iomem			*pbs_regs,
++	struct al_pbs_apb_mem_config	*cfg)
++{
++	struct al_pbs_regs __iomem *regs = (struct al_pbs_regs __iomem *)pbs_regs;
++
++	al_assert(pbs_regs);
++	al_assert(cfg);
++
++	al_reg_write32_masked(
++		&regs->unit.apb_mem_conf_int,
++		PBS_UNIT_APB_MEM_CONF_INT_CFG_BOOTROM_PARITY_EN |
++		PBS_UNIT_APB_MEM_CONF_INT_CFG_RD_SLV_ERR_EN |
++		PBS_UNIT_APB_MEM_CONF_INT_CFG_RD_DEC_ERR_EN |
++		PBS_UNIT_APB_MEM_CONF_INT_CFG_WR_SLV_ERR_EN |
++		PBS_UNIT_APB_MEM_CONF_INT_CFG_WR_DEC_ERR_EN,
++		(cfg->bootrom_parity_en ? PBS_UNIT_APB_MEM_CONF_INT_CFG_BOOTROM_PARITY_EN : 0) |
++		(cfg->rd_slv_err_en ? PBS_UNIT_APB_MEM_CONF_INT_CFG_RD_SLV_ERR_EN : 0) |
++		(cfg->rd_dec_err_en ? PBS_UNIT_APB_MEM_CONF_INT_CFG_RD_DEC_ERR_EN : 0) |
++		(cfg->wr_slv_err_en ? PBS_UNIT_APB_MEM_CONF_INT_CFG_WR_SLV_ERR_EN : 0) |
++		(cfg->wr_dec_err_en ? PBS_UNIT_APB_MEM_CONF_INT_CFG_WR_DEC_ERR_EN : 0));
++}
++
+diff --git a/drivers/thermal/alpine/al_hal_pbs_utils.h b/drivers/thermal/alpine/al_hal_pbs_utils.h
+new file mode 100644
+index 000000000..96b8f4a02
+--- /dev/null
++++ b/drivers/thermal/alpine/al_hal_pbs_utils.h
+@@ -0,0 +1,161 @@
++/*******************************************************************************
++Copyright (C) 2015 Annapurna Labs Ltd.
++
++This file may be licensed under the terms of the Annapurna Labs Commercial
++License Agreement.
++
++Alternatively, this file can be distributed under the terms of the GNU General
++Public License V2 as published by the Free Software Foundation and can be
++found at http://www.gnu.org/licenses/gpl-2.0.html
++
++Alternatively, redistribution and use in source and binary forms, with or
++without modification, are permitted provided that the following conditions are
++met:
++
++    *     Redistributions of source code must retain the above copyright notice,
++this list of conditions and the following disclaimer.
++
++    *     Redistributions in binary form must reproduce the above copyright
++notice, this list of conditions and the following disclaimer in
++the documentation and/or other materials provided with the
++distribution.
++
++THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
++ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
++WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
++ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
++(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
++LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
++ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
++SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++*******************************************************************************/
++
++/**
++ * @defgroup group_pbs_utils PBS Utils
++ * @ingroup group_pbs_api
++ *  PBS UTILS API
++ *  @{
++ * @file   al_hal_pbs_utils.h
++ *
++ * @brief C Header file for PBS miscelaneous utils
++ */
++
++#ifndef __AL_HAL_PBS_UTILS_H__
++#define __AL_HAL_PBS_UTILS_H__
++
++#include "al_hal_pbs_regs.h"
++#include "al_hal_types.h"
++
++/* *INDENT-OFF* */
++#ifdef __cplusplus
++extern "C" {
++#endif
++/* *INDENT-ON* */
++
++/**
++ * Get Device ID
++ *
++ * @param	pbs_regs
++ *		PBS register file base
++ *
++ * @returns	Device ID:
++ *		PBS_UNIT_CHIP_ID_DEV_ID_ALPINE_V1 - Alpine V1
++ *		PBS_UNIT_CHIP_ID_DEV_ID_ALPINE_V2 - Alpine V2
++ *		PBS_UNIT_CHIP_ID_DEV_ID_ALPINE_V3 - Alpine V3
++ *		...
++ */
++unsigned int al_pbs_dev_id_get(
++	void __iomem *pbs_regs);
++
++/**
++ * Get Device revision ID
++ *
++ * @param	pbs_regs
++ *		PBS register file base
++ *
++ * @returns	Device revision ID:
++ *		Alpine V1/V2 - always 0
++ *		Alpine V3:
++ *		- PBS_UNIT_CHIP_ID_DEV_REV_ID_ALPINE_V3_TC
++ *		- PBS_UNIT_CHIP_ID_DEV_REV_ID_ALPINE_V3_MAIN
++ */
++unsigned int al_pbs_dev_rev_id_get(
++	void __iomem *pbs_regs);
++
++/**
++ * AXI timeout set
++ *
++ * Each configuration access is protected by a timeout, which expires when the unit does not
++ * respond after the counter reaches the register value limit.
++ * On Alpine V2 onwards there's a separate timeout for SPI slave.
++ *
++ * @param	pbs_regs
++ *		PBS register file base
++ * @param	num_cyc
++ *		Number of I/O fabric clock cycles until expiration
++ *		Note: On Alpine V2 onwards, bits 31..24 must be zero
++ * @param	num_cyc_spi
++ *		Number of I/O fabric clock cycles until expiration of SPI slave access
++ *		Note: Bits 15..0 of 'num_cyc' and 'num_cyc_spi' must be equal
++ *		Note: Bits 24..16 must be zero
++ *		Note: Ignored on Alpine V1 and 'num_cyc' used instead
++ */
++void al_pbs_axi_timeout_set(
++	void __iomem	*pbs_regs,
++	unsigned int	num_cyc,
++	unsigned int	num_cyc_spi);
++
++/**
++ * Enable/disable access to 'winit' registers
++ *
++ * @param	pbs_regs
++ *		PBS register file base
++ * @param	en
++ *		Non zero for enabling, zero for disabling
++ */
++void al_pbs_winit_access_en(
++	void __iomem	*pbs_regs,
++	al_bool		en);
++
++struct al_pbs_apb_mem_config {
++	/** Enables parity protection on the integrated SRAM. */
++	al_bool bootrom_parity_en;
++	/**
++	 * When set, reports a slave error whenthe slave returns an AXI slave error, for
++	 * configuration access to the internal configuration space.
++	 */
++	al_bool rd_slv_err_en;
++	/**
++	 * When set, reports a decode error when timeout has occurred for configuration access to
++	 * the internal configuration space.
++	 */
++	al_bool rd_dec_err_en;
++	/**
++	 * When set, reports a slave error, when the slave returns an AXI slave error, for
++	 * configuration access to the internal configuration space.
++	 */
++	al_bool wr_slv_err_en;
++	/**
++	 * When set, reports a decode error when timeout has occurred for configuration access to
++	 * the internal configuration space.
++	 */
++	al_bool wr_dec_err_en;
++};
++
++/**
++ * APB access configuration
++ *
++ * @param	pbs_regs
++ *		PBS register file base
++ * @param	cfg
++ *		Required configuration
++ */
++void al_pbs_apb_mem_config_set(
++	void __iomem			*pbs_regs,
++	struct al_pbs_apb_mem_config	*cfg);
++
++#endif
++/** @} end of PBS group */
+diff --git a/drivers/thermal/alpine/al_hal_plat_services.h b/drivers/thermal/alpine/al_hal_plat_services.h
+new file mode 100644
+index 000000000..ce98aa75e
+--- /dev/null
++++ b/drivers/thermal/alpine/al_hal_plat_services.h
+@@ -0,0 +1,224 @@
++/*******************************************************************************
++Copyright (C) 2011 Annapurna Labs Ltd.
++
++This software file is triple licensed: you can use it either under the terms of
++Commercial, the GPL, or the BSD license, at your option.
++
++a) If you received this File from Annapurna Labs and you have entered into a
++   commercial license agreement (a "Commercial License") with Annapurna Labs,
++   the File is licensed to you under the terms of the applicable Commercial
++   License.
++
++Alternatively,
++
++b) This file is free software; you can redistribute it and/or
++   modify it under the terms of the GNU General Public License as
++   published by the Free Software Foundation; either version 2 of the
++   License, or (at your option) any later version.
++
++   This library is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++   GNU General Public License for more details.
++
++   You should have received a copy of the GNU General Public
++   License along with this library; if not, write to the Free
++   Software Foundation, Inc., 51 Franklin St, Fifth Floor, Boston,
++   MA 02110-1301 USA
++
++Alternatively,
++
++c) Redistribution and use in source and binary forms, with or without
++   modification, are permitted provided that the following conditions are met:
++
++    *   Redistributions of source code must retain the above copyright notice,
++        this list of conditions and the following disclaimer.
++
++    *   Redistributions in binary form must reproduce the above copyright
++        notice, this list of conditions and the following disclaimer in the
++        documentation and/or other materials provided with the distribution.
++
++ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
++ ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
++ WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++ DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
++ ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
++ (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
++ LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
++ ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
++ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++*******************************************************************************/
++/**
++ * @defgroup group_services Platform Services API
++ *  Platform Services API
++ *  @{
++ * @file   al_hal_plat_services.h
++ *
++ * @brief  API for Platform services provided for to HAL drivers
++ *
++ *
++ */
++
++#ifndef __PLAT_SERVICES_H__
++#define __PLAT_SERVICES_H__
++
++#include <linux/kernel.h>
++#include <linux/io.h>
++#include <linux/printk.h>
++#include <linux/delay.h>
++
++#include <linux/errno.h>
++
++/* *INDENT-OFF* */
++#ifdef __cplusplus
++extern "C" {
++#endif
++/* *INDENT-ON* */
++
++#define al_reg_read8(l)		readb(l)
++#define al_reg_read16(l)	readw(l)
++#define al_reg_read32(l)	readl(l)
++#define al_reg_read64(l)	readq(l)
++
++#define al_reg_write8(l,v)	writeb(v,l)
++#define al_reg_write16(l,v)	writew(v,l)
++#define al_reg_write32(l,v)	writel(v,l)
++#define al_reg_write64(l,v)	writeq(v,l)
++
++#if defined(CONFIG_ARM) || defined (CONFIG_ARM64)
++/*
++ * Relaxed register read/write functions don't involve cpu instructions that
++ * force syncronization, nor ordering between the register access and memory
++ * data access.
++ * These instructions are used in performance critical code to avoid the
++ * overhead of the synchronization instructions.
++ */
++#define al_reg_read32_relaxed(l)	readl_relaxed(l)
++#define al_reg_write32_relaxed(l,v)	writel_relaxed(v,l)
++#else
++#define al_reg_read32_relaxed(l)	readl(l)
++#define al_reg_write32_relaxed(l,v)	writel(v,l)
++#endif
++
++/**
++ * print message
++ *
++ * @param type of message
++ * @param format
++ */
++#define al_print(fmt, ...) 		printk(KERN_INFO fmt, ##__VA_ARGS__)
++
++/**
++ * print error message
++ *
++ * @param format
++ */
++#define al_err(...)			pr_err(__VA_ARGS__)
++
++/**
++ * print warning message
++ *
++ * @param format
++ */
++#define al_warn(...)			pr_info(__VA_ARGS__)
++
++/**
++ * print info message
++ *
++ * @param format
++ */
++#define al_info(...)			pr_info(__VA_ARGS__)
++
++/**
++ * print debug message
++ *
++ * @param format
++ */
++#define al_dbg(...)			pr_debug(__VA_ARGS__)
++
++/**
++ * Assertion
++ *
++ * @param condition
++ */
++#define al_assert(COND)		BUG_ON(!(COND))
++
++/**
++  * Make sure data will be visible by DMA masters. usually this is achieved by
++  * the ARM DMB instruction.
++  */
++
++static inline void al_data_memory_barrier(void)
++{
++	mb();
++}
++
++/**
++  * Make sure data will be visible in order by other cpus masters.
++  */
++static inline void al_smp_data_memory_barrier(void)
++{
++	smp_mb();
++}
++
++static inline void al_local_data_memory_barrier(void)
++{
++	mb();
++}
++
++/**
++ * al_udelay - micro sec delay
++ * @param micro seconds to delay
++ */
++#define al_udelay(u)    udelay(u)
++
++#define al_msleep(m)		msleep(m)
++
++#define swap16_to_le(x)		cpu_to_le16(x)
++#define swap32_to_le(x)		cpu_to_le32(x)
++#define swap64_to_le(x)		cpu_to_le64(x)
++#define swap16_from_le(x)	le16_to_cpu(x)
++#define swap32_from_le(x)	le32_to_cpu(x)
++#define swap64_from_le(x)	le64_to_cpu(x)
++
++/**
++ * Memory set
++ *
++ * @param memory pointer
++ * @param value for setting
++ * @param number of bytes to set
++ */
++#define al_memset(p, val, cnt)  memset(p, val, cnt)
++
++/**
++ * memory compare
++ *
++ * @param  p1 memory pointer
++ * @param  p2 memory pointer
++ * @param  cnt number of bytes to compare
++ *
++ * @return 0 if equal, else otherwise
++ */
++#define al_memcmp(p1, p2, cnt)  memcmp(p1, p2, cnt)
++
++/**
++ * memory copy
++ *
++ * @param  dest memory pointer to destination
++ * @param  src memory pointer to source
++ * @param  cnt number of bytes to copy
++ */
++#define al_memcpy(dest, src, cnt)	memcpy(dest, src, cnt)
++
++/* Count number of 1-bits */
++#define al_popcount(x)			hweight32(x)
++
++/* *INDENT-OFF* */
++#ifdef __cplusplus
++}
++#endif
++/* *INDENT-ON* */
++/** @} end of Platform Services API group */
++#endif				/* __PLAT_SERVICES_H__ */
+diff --git a/drivers/thermal/alpine/al_hal_plat_types.h b/drivers/thermal/alpine/al_hal_plat_types.h
+new file mode 100644
+index 000000000..e7039c1c6
+--- /dev/null
++++ b/drivers/thermal/alpine/al_hal_plat_types.h
+@@ -0,0 +1,123 @@
++/*******************************************************************************
++Copyright (C) 2015 Annapurna Labs Ltd.
++
++This file may be licensed under the terms of the Annapurna Labs Commercial
++License Agreement.
++
++Alternatively, this file can be distributed under the terms of the GNU General
++Public License V2 as published by the Free Software Foundation and can be
++found at http://www.gnu.org/licenses/gpl-2.0.html
++
++Alternatively, redistribution and use in source and binary forms, with or
++without modification, are permitted provided that the following conditions are
++met:
++
++    *     Redistributions of source code must retain the above copyright notice,
++this list of conditions and the following disclaimer.
++
++    *     Redistributions in binary form must reproduce the above copyright
++notice, this list of conditions and the following disclaimer in
++the documentation and/or other materials provided with the
++distribution.
++
++THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
++ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
++WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
++ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
++(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
++LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
++ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
++SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++*******************************************************************************/
++
++/**
++ * @defgroup group_services Platform Services API
++ *  @{
++ * @file   plat_api/sample/al_hal_plat_types.h
++ *
++ */
++
++#ifndef __PLAT_TYPES_H__
++#define __PLAT_TYPES_H__
++
++#include <linux/types.h>
++
++/* *INDENT-OFF* */
++#ifdef __cplusplus
++extern "C" {
++#endif
++/* *INDENT-ON* */
++
++/* Basic data types */
++typedef int al_bool;		/** boolean */
++#define AL_TRUE			1
++#define AL_FALSE		0
++
++
++/* define types */
++#ifndef AL_HAVE_TYPES
++typedef unsigned char uint8_t;	/** unsigned 8 bits */
++typedef unsigned short uint16_t;	/** unsigned 16 bits */
++typedef unsigned int uint32_t;	/** unsigned 32 bits */
++typedef unsigned long long uint64_t;	/** unsigned 64 bits */
++
++typedef signed char int8_t;	/** signed 8 bits */
++typedef short int int16_t;	/** signed 16 bits */
++typedef signed int int32_t;	/** signed 32 bits */
++
++/** An unsigned int that is guaranteed to be the same size as a pointer */
++/** C99 standard */
++typedef unsigned long uintptr_t;
++#endif
++
++
++/** in LPAE mode, the address address is 40 bit, we extend it to 64 bit */
++typedef dma_addr_t al_phys_addr_t;
++
++/** this defines the cpu endiancess. */
++#define PLAT_ARCH_IS_LITTLE()	AL_TRUE
++
++#define __STRINGIFY(a) #a
++
++/* 32-bit types */
++#define __PRI32(x) __STRINGIFY(x)
++
++#define PRId32		__PRI32(d)
++#define PRIi32		__PRI32(i)
++#define PRIo32		__PRI32(o)
++#define PRIu32		__PRI32(u)
++#define PRIx32		__PRI32(x)
++#define PRIX32		__PRI32(X)
++
++
++/* 64-bit types */
++#define __PRI64(x) __STRINGIFY(ll##x)
++
++#define PRId64		__PRI64(d)
++#define PRIi64		__PRI64(i)
++#define PRIo64		__PRI64(o)
++#define PRIu64		__PRI64(u)
++#define PRIx64		__PRI64(x)
++#define PRIX64		__PRI64(X)
++
++/* ptr types */
++#define __PRIPTR(x) __STRINGIFY(l##x)
++
++#define PRIdPTR		__PRIPTR(d)
++#define PRIiPTR		__PRIPTR(i)
++#define PRIoPTR		__PRIPTR(o)
++#define PRIuPTR		__PRIPTR(u)
++#define PRIxPTR		__PRIPTR(x)
++#define PRIXPTR		__PRIPTR(X)
++
++/* *INDENT-OFF* */
++#ifdef __cplusplus
++}
++#endif
++/* *INDENT-ON* */
++/** @} end of Platform Services API group */
++
++#endif				/* __PLAT_TYPES_H__ */
+diff --git a/drivers/thermal/alpine/al_hal_reg_utils.h b/drivers/thermal/alpine/al_hal_reg_utils.h
+new file mode 100644
+index 000000000..dce59be37
+--- /dev/null
++++ b/drivers/thermal/alpine/al_hal_reg_utils.h
+@@ -0,0 +1,202 @@
++/*******************************************************************************
++Copyright (C) 2015 Annapurna Labs Ltd.
++
++This file may be licensed under the terms of the Annapurna Labs Commercial
++License Agreement.
++
++Alternatively, this file can be distributed under the terms of the GNU General
++Public License V2 as published by the Free Software Foundation and can be
++found at http://www.gnu.org/licenses/gpl-2.0.html
++
++Alternatively, redistribution and use in source and binary forms, with or
++without modification, are permitted provided that the following conditions are
++met:
++
++    *     Redistributions of source code must retain the above copyright notice,
++this list of conditions and the following disclaimer.
++
++    *     Redistributions in binary form must reproduce the above copyright
++notice, this list of conditions and the following disclaimer in
++the documentation and/or other materials provided with the
++distribution.
++
++THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
++ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
++WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
++ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
++(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
++LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
++ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
++SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++*******************************************************************************/
++
++/**
++ * @defgroup group_common HAL Common Layer
++ *  @{
++ * @file   al_hal_reg_utils.h
++ *
++ * @brief  Register utilities used by HALs and platform layer
++ *
++ *
++ */
++
++#ifndef __AL_HAL_REG_UTILS_H__
++#define __AL_HAL_REG_UTILS_H__
++
++#include "al_hal_types.h"
++
++/* *INDENT-OFF* */
++#ifdef __cplusplus
++extern "C" {
++#endif
++/* *INDENT-ON* */
++
++#define AL_BIT(b)		(1UL << (b))
++#define AL_BIT_64(b)	(1ULL << (b))
++
++#define AL_ADDR_LOW(x)	((uint32_t)((al_phys_addr_t)(x)))
++#define AL_ADDR_HIGH(x)	((uint32_t)((((al_phys_addr_t)(x)) >> 16) >> 16))
++
++/** get field out of 32 bit register */
++#define AL_REG_FIELD_GET(reg, mask, shift)  (((reg) & (mask)) >> (shift))
++
++/** set field of 32 bit register */
++#define AL_REG_FIELD_SET(reg, mask, shift, val)			\
++	(reg) =							\
++		(((reg) & (~(mask))) |				\
++		((((unsigned)(val)) << (shift)) & (mask)))
++
++/** set field of 64 bit register */
++#define AL_REG_FIELD_SET_64(reg, mask, shift, val)		\
++	((reg) =						\
++		(((reg) & (~(mask))) |				\
++		((((uint64_t)(val)) << (shift)) & (mask))))
++
++/** get single bit out of 32 bit register */
++#define AL_REG_BIT_GET(reg, shift)				\
++	AL_REG_FIELD_GET(reg, AL_BIT(shift), shift)
++
++#define AL_REG_BITS_FIELD(shift, val)				\
++		(((unsigned)(val)) << (shift))
++
++/** set single bit field of 32 bit register to a given value */
++#define AL_REG_BIT_VAL_SET(reg, shift, val)				\
++	AL_REG_FIELD_SET(reg, AL_BIT(shift), shift, val)
++
++/** set single bit of 32 bit register to 1 */
++#define AL_REG_BIT_SET(reg, shift)				\
++	AL_REG_BIT_VAL_SET(reg, shift, 1)
++
++/** clear single bit of 32 bit register */
++#define AL_REG_BIT_CLEAR(reg, shift)				\
++	AL_REG_BIT_VAL_SET(reg, shift, 0)
++
++
++#define AL_BIT_MASK(n)						\
++	(AL_BIT(n) - 1)
++
++#define AL_BIT_MASK_64(n)						\
++	(AL_BIT_64(n) - 1)
++
++#define AL_FIELD_MASK(msb, lsb)					\
++	(AL_BIT(msb) + AL_BIT_MASK(msb) - AL_BIT_MASK(lsb))
++
++/** set value (0/1) to the bits specified by mask */
++#define AL_REG_MASK_SET_VAL(reg, mask, val)			\
++	((reg) = (val) ? (((reg) | (mask))) : (((reg) & (~(mask)))))
++
++/** indicates whether any bit specified by mask is set */
++#define AL_REG_MASK_IS_SET(reg, mask)			\
++	(((reg) & (mask)) ? 1 : 0)
++
++/** clear bits specified by mask */
++#define AL_REG_MASK_CLEAR(reg, mask)			\
++	AL_REG_MASK_SET_VAL(reg, mask, 0)
++
++/** set bits specified by mask */
++#define AL_REG_MASK_SET(reg, mask)			\
++	AL_REG_MASK_SET_VAL(reg, mask, 1)
++
++/** clear bits specified by clear_mask, and set bits specified by set_mask */
++#define AL_REG_CLEAR_AND_SET(reg, clear_mask, set_mask)			\
++	(reg) =	(((reg) & (~(clear_mask))) | (set_mask))
++
++#define AL_ALIGN_UP(val, size)					\
++	((size) * (((val) + (size) - 1) / (size)))
++
++/** take bits selected by mask from one data, the rest from background */
++#define AL_MASK_VAL(mask, data, background)		\
++	(((mask) & (data)) | ((~(mask)) & (background)))
++
++/** check validity of field value range */
++#define AL_REG_FIELD_RANGE_VALID(val, mask, shift) \
++	((val) <= ((mask) >> (shift)))
++
++/**
++ * 8 bits register masked write
++ *
++ * @param	reg
++ *	register address
++ * @param	mask
++ *	bits not selected (1) by mask will be left unchanged
++ * @param	data
++ *	data to write. bits not selected by mask ignored.
++ */
++static inline void al_reg_write8_masked(uint8_t __iomem *reg, uint8_t mask
++								, uint8_t data)
++{
++	uint8_t temp;
++	temp = al_reg_read8(reg);
++	al_reg_write8(reg, AL_MASK_VAL(mask, data, temp));
++}
++
++
++/**
++ * 16 bits register masked write
++ *
++ * @param	reg
++ *	register address
++ * @param	mask
++ *	bits not selected (1) by mask will be left unchanged
++ * @param	data
++ *	data to write. bits not selected by mask ignored.
++ */
++static inline void al_reg_write16_masked(uint16_t __iomem *reg, uint16_t mask
++								, uint16_t data)
++{
++	uint16_t temp;
++	temp = al_reg_read16(reg);
++	al_reg_write16(reg, AL_MASK_VAL(mask, data, temp));
++}
++
++
++/**
++ * 32 bits register masked write
++ *
++ * @param	reg
++ *	register address
++ * @param	mask
++ *	bits not selected (1) by mask will be left unchanged
++ * @param	data
++ *	data to write. bits not selected by mask ignored.
++ */
++#if !defined(AL_REG_WRITE_32_MASKED_DEFINED)
++static inline void al_reg_write32_masked(uint32_t __iomem *reg, uint32_t mask, uint32_t data)
++{
++	uint32_t temp;
++	temp = al_reg_read32(reg);
++	al_reg_write32(reg, AL_MASK_VAL(mask, data, temp));
++}
++#endif
++
++/* *INDENT-OFF* */
++#ifdef __cplusplus
++}
++#endif
++/* *INDENT-ON* */
++/** @} end of Common group */
++#endif
++
+diff --git a/drivers/thermal/alpine/al_hal_thermal_sensor.c b/drivers/thermal/alpine/al_hal_thermal_sensor.c
+new file mode 100644
+index 000000000..812de9a2f
+--- /dev/null
++++ b/drivers/thermal/alpine/al_hal_thermal_sensor.c
+@@ -0,0 +1,308 @@
++/*******************************************************************************
++Copyright (C) 2015 Annapurna Labs Ltd.
++
++This file may be licensed under the terms of the Annapurna Labs Commercial
++License Agreement.
++
++Alternatively, this file can be distributed under the terms of the GNU General
++Public License V2 as published by the Free Software Foundation and can be
++found at http://www.gnu.org/licenses/gpl-2.0.html
++
++Alternatively, redistribution and use in source and binary forms, with or
++without modification, are permitted provided that the following conditions are
++met:
++
++    *     Redistributions of source code must retain the above copyright notice,
++this list of conditions and the following disclaimer.
++
++    *     Redistributions in binary form must reproduce the above copyright
++notice, this list of conditions and the following disclaimer in
++the documentation and/or other materials provided with the
++distribution.
++
++THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
++ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
++WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
++ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
++(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
++LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
++ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
++SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++*******************************************************************************/
++
++#include "al_hal_thermal_sensor.h"
++#include "al_hal_thermal_sensor_regs.h"
++#include "al_hal_pbs_utils.h"
++
++#define OFFSET_V1		1154	/* 115.4 x 10 - for better accuracy */
++#define MULTIPLIER_V1	3523	/* 352.3 x 10 - for better accuracy */
++
++#define OFFSET_V2		1090	/* 109.0 x 10 */
++#define MULTIPLIER_V2	3520	/* 352.0 x 10 */
++
++#define READOUT_TO_CELCIUS(readout, offset, multiplier)		\
++	((((((int)(readout)) * ((int)(multiplier))) / 4096) - ((int)(offset))) / 10)
++
++#define CELCIUS_TO_READOUT(celcius, offset, multiplier)		\
++	((((10 * (celcius)) + (offset)) * 4096) / (multiplier))
++
++#define AL_THERMAL_SENSOR_MIN_THRESHOLD_VAL	0
++#define AL_THERMAL_SENSOR_MAX_THRESHOLD_VAL	0xfff
++
++/******************************************************************************
++ ******************************************************************************/
++int al_thermal_sensor_handle_init(
++	struct al_thermal_sensor_handle	*thermal_sensor_handle,
++	void __iomem		*thermal_sensor_reg_base,
++	void __iomem		*pbs_regs_base)
++{
++	unsigned int dev_id;
++
++	al_assert(thermal_sensor_handle);
++	al_assert(thermal_sensor_reg_base);
++	al_assert(pbs_regs_base);
++
++	thermal_sensor_handle->regs = (struct al_thermal_sensor_regs __iomem *)
++		thermal_sensor_reg_base;
++
++	dev_id = al_pbs_dev_id_get(pbs_regs_base);
++	if (dev_id == PBS_UNIT_CHIP_ID_DEV_ID_ALPINE_V1) {
++		thermal_sensor_handle->offset = OFFSET_V1;
++		thermal_sensor_handle->multiplier = MULTIPLIER_V1;
++	} else {
++		thermal_sensor_handle->offset = OFFSET_V2;
++		thermal_sensor_handle->multiplier = MULTIPLIER_V2;
++	}
++
++	thermal_sensor_handle->ever_valid = 0;
++
++	return 0;
++}
++
++/******************************************************************************
++ ******************************************************************************/
++void al_thermal_sensor_trim_set(
++	struct al_thermal_sensor_handle *thermal_sensor_handle,
++	unsigned int			trim)
++{
++	struct al_thermal_sensor_regs __iomem *regs;
++
++	al_assert(thermal_sensor_handle);
++
++	regs = thermal_sensor_handle->regs;
++
++	al_reg_write32_masked(
++		&regs->unit.static_config,
++		THERMAL_SENSE_UNIT_STATIC_CONFIG_TRIM_MASK,
++		trim << THERMAL_SENSE_UNIT_STATIC_CONFIG_TRIM_SHIFT);
++}
++
++/******************************************************************************
++ ******************************************************************************/
++void al_thermal_sensor_threshold_config(
++	struct al_thermal_sensor_handle *thermal_sensor_handle,
++	int				low_temp_threshold,
++	int				high_temp_threshold)
++{
++	struct al_thermal_sensor_regs __iomem *regs;
++	unsigned int low_threshold, high_threshold;
++
++	al_assert(thermal_sensor_handle);
++
++	low_threshold =
++		(low_temp_threshold ==
++		 AL_THERMAL_SENSOR_LOW_THRESHOLD_DISABLE) ?
++		AL_THERMAL_SENSOR_MIN_THRESHOLD_VAL :
++		(unsigned int)CELCIUS_TO_READOUT(low_temp_threshold,
++				thermal_sensor_handle->offset,
++				thermal_sensor_handle->multiplier);
++	high_threshold =
++		(high_temp_threshold ==
++		 AL_THERMAL_SENSOR_HIGH_THRESHOLD_DISABLE) ?
++		AL_THERMAL_SENSOR_MAX_THRESHOLD_VAL :
++		(unsigned int)CELCIUS_TO_READOUT(high_temp_threshold,
++				thermal_sensor_handle->offset,
++				thermal_sensor_handle->multiplier);
++
++	regs = thermal_sensor_handle->regs;
++
++	al_reg_write32(
++		&regs->unit.threshold_config,
++		(low_threshold <<
++		THERMAL_SENSE_UNIT_THRESHOLD_CONFIG_LOW_TEMP_THRESHOLD_SHIFT) |
++		(high_threshold <<
++		THERMAL_SENSE_UNIT_THRESHOLD_CONFIG_HIGH_TEMP_THRESHOLD_SHIFT));
++}
++
++/******************************************************************************
++ ******************************************************************************/
++void al_thermal_sensor_threshold_get(
++	struct al_thermal_sensor_handle *thermal_sensor_handle,
++	int				*low_temp_threshold,
++	int				*high_temp_threshold)
++{
++	struct al_thermal_sensor_regs __iomem *regs;
++	uint32_t threshold_config;
++	unsigned int low_threshold;
++	unsigned int high_threshold;
++	int temp_threshold;
++
++	al_assert(thermal_sensor_handle);
++
++	regs = thermal_sensor_handle->regs;
++	threshold_config = al_reg_read32(&regs->unit.threshold_config);
++
++	low_threshold = AL_REG_FIELD_GET(threshold_config,
++				THERMAL_SENSE_UNIT_THRESHOLD_CONFIG_LOW_TEMP_THRESHOLD_MASK,
++				THERMAL_SENSE_UNIT_THRESHOLD_CONFIG_LOW_TEMP_THRESHOLD_SHIFT);
++	if (low_threshold == AL_THERMAL_SENSOR_MIN_THRESHOLD_VAL)
++		temp_threshold = AL_THERMAL_SENSOR_LOW_THRESHOLD_DISABLE;
++	else
++		temp_threshold = READOUT_TO_CELCIUS(low_threshold,
++				thermal_sensor_handle->offset,
++				thermal_sensor_handle->multiplier);
++
++	if (low_temp_threshold != NULL)
++		*low_temp_threshold = temp_threshold;
++
++	high_threshold = AL_REG_FIELD_GET(threshold_config,
++				THERMAL_SENSE_UNIT_THRESHOLD_CONFIG_HIGH_TEMP_THRESHOLD_MASK,
++				THERMAL_SENSE_UNIT_THRESHOLD_CONFIG_HIGH_TEMP_THRESHOLD_SHIFT);
++	if (high_threshold == AL_THERMAL_SENSOR_MAX_THRESHOLD_VAL)
++		temp_threshold = AL_THERMAL_SENSOR_HIGH_THRESHOLD_DISABLE;
++	else
++		temp_threshold = READOUT_TO_CELCIUS(high_threshold,
++				thermal_sensor_handle->offset,
++				thermal_sensor_handle->multiplier);
++
++	if (high_temp_threshold != NULL)
++		*high_temp_threshold = temp_threshold;
++}
++
++/******************************************************************************
++ ******************************************************************************/
++void al_thermal_sensor_enable_set(
++	struct al_thermal_sensor_handle	*thermal_sensor_handle,
++	int				enable)
++{
++	struct al_thermal_sensor_regs __iomem *regs;
++
++	al_assert(thermal_sensor_handle);
++
++	regs = thermal_sensor_handle->regs;
++
++	if (!enable)
++		al_reg_write32(&regs->unit.dynamic_config, 0);
++
++	al_reg_write32_masked(
++		&regs->unit.static_config,
++		THERMAL_SENSE_UNIT_STATIC_CONFIG_POWER_DOWN |
++		THERMAL_SENSE_UNIT_STATIC_CONFIG_ENABLE,
++		enable ?
++		THERMAL_SENSE_UNIT_STATIC_CONFIG_ENABLE :
++		THERMAL_SENSE_UNIT_STATIC_CONFIG_POWER_DOWN);
++}
++
++/******************************************************************************
++ ******************************************************************************/
++int al_thermal_sensor_is_ready(
++	struct al_thermal_sensor_handle	*thermal_sensor_handle)
++{
++	struct al_thermal_sensor_regs __iomem *regs;
++	uint32_t status_reg_val;
++	int is_valid;
++
++	al_assert(thermal_sensor_handle);
++
++	regs = thermal_sensor_handle->regs;
++
++	status_reg_val = al_reg_read32(
++		&regs->unit.status);
++
++	is_valid = ((status_reg_val & THERMAL_SENSE_UNIT_STATUS_T_PWR_OK) &&
++		(status_reg_val & THERMAL_SENSE_UNIT_STATUS_T_INIT_DONE));
++
++	return is_valid;
++}
++
++/******************************************************************************
++ ******************************************************************************/
++void al_thermal_sensor_trigger_once(
++	struct al_thermal_sensor_handle	*thermal_sensor_handle)
++{
++	struct al_thermal_sensor_regs __iomem *regs;
++
++	al_assert(thermal_sensor_handle);
++
++	regs = thermal_sensor_handle->regs;
++
++	al_reg_write32(&regs->unit.dynamic_config,
++		THERMAL_SENSE_UNIT_DYNAMIC_CONFIG_RUN_ONCE);
++}
++
++/******************************************************************************
++ ******************************************************************************/
++void al_thermal_sensor_trigger_continuous(
++	struct al_thermal_sensor_handle	*thermal_sensor_handle)
++{
++	struct al_thermal_sensor_regs __iomem *regs;
++
++	al_assert(thermal_sensor_handle);
++
++	regs = thermal_sensor_handle->regs;
++
++	al_reg_write32(&regs->unit.dynamic_config,
++		THERMAL_SENSE_UNIT_DYNAMIC_CONFIG_KEEP_RUNNING);
++}
++
++/******************************************************************************
++ ******************************************************************************/
++int al_thermal_sensor_readout_is_valid(
++	struct al_thermal_sensor_handle	*thermal_sensor_handle)
++{
++	struct al_thermal_sensor_regs __iomem *regs;
++	uint32_t status_reg_val;
++	int is_valid;
++
++	al_assert(thermal_sensor_handle);
++
++	regs = thermal_sensor_handle->regs;
++
++	status_reg_val = al_reg_read32(
++		&regs->unit.status);
++
++	is_valid = ((status_reg_val & THERMAL_SENSE_UNIT_STATUS_T_PWR_OK) &&
++		(status_reg_val & THERMAL_SENSE_UNIT_STATUS_T_INIT_DONE) &&
++		(status_reg_val & THERMAL_SENSE_UNIT_STATUS_T_VALID));
++
++	if (is_valid)
++		thermal_sensor_handle->ever_valid = is_valid;
++
++	if (thermal_sensor_handle->ever_valid) {
++		thermal_sensor_handle->readout_raw = (status_reg_val &
++			THERMAL_SENSE_UNIT_STATUS_T_RESULT_MASK) >>
++			THERMAL_SENSE_UNIT_STATUS_T_RESULT_SHIFT;
++	}
++
++	return thermal_sensor_handle->ever_valid;
++}
++
++/******************************************************************************
++ ******************************************************************************/
++int al_thermal_sensor_readout_get(
++	struct al_thermal_sensor_handle	*thermal_sensor_handle)
++{
++	int readout;
++
++	al_assert(thermal_sensor_handle);
++
++	readout = READOUT_TO_CELCIUS(thermal_sensor_handle->readout_raw,
++			thermal_sensor_handle->offset,
++			thermal_sensor_handle->multiplier);
++
++	return readout;
++}
++
+diff --git a/drivers/thermal/alpine/al_hal_thermal_sensor.h b/drivers/thermal/alpine/al_hal_thermal_sensor.h
+new file mode 100644
+index 000000000..a7d9c5ea5
+--- /dev/null
++++ b/drivers/thermal/alpine/al_hal_thermal_sensor.h
+@@ -0,0 +1,212 @@
++/*******************************************************************************
++Copyright (C) 2015 Annapurna Labs Ltd.
++
++This file may be licensed under the terms of the Annapurna Labs Commercial
++License Agreement.
++
++Alternatively, this file can be distributed under the terms of the GNU General
++Public License V2 as published by the Free Software Foundation and can be
++found at http://www.gnu.org/licenses/gpl-2.0.html
++
++Alternatively, redistribution and use in source and binary forms, with or
++without modification, are permitted provided that the following conditions are
++met:
++
++    *     Redistributions of source code must retain the above copyright notice,
++this list of conditions and the following disclaimer.
++
++    *     Redistributions in binary form must reproduce the above copyright
++notice, this list of conditions and the following disclaimer in
++the documentation and/or other materials provided with the
++distribution.
++
++THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
++ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
++WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
++ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
++(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
++LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
++ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
++SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++*******************************************************************************/
++
++/**
++ * @defgroup group_thermal_sensor Thermal Sensor
++ * @ingroup group_sys_services
++ *  @{
++ *      @file  al_hal_thermal_sensor.h
++ *      @brief HAL Driver Header for the Annapurna Labs thermal sensor unit
++ *
++ */
++
++#ifndef _AL_HAL_THERMAL_SENSE_H_
++#define _AL_HAL_THERMAL_SENSE_H_
++
++#include "al_hal_common.h"
++
++/******************************* Constants ***********************************/
++/** Value to be used for disabling the low temperature threshold */
++#define AL_THERMAL_SENSOR_LOW_THRESHOLD_DISABLE		-1000
++/** Value to be used for disabling the high temperature threshold */
++#define AL_THERMAL_SENSOR_HIGH_THRESHOLD_DISABLE	1000
++
++/*********************** Data Structures and Types ***************************/
++
++/**
++ * al_thermal_sensor_handle: data structure used by the HAL to handle thermal
++ * sensor functionality. this structure is allocated and set to zeros by the
++ * upper layer, then it is initialized by the al_thermal_sensor_init() that
++ * should be called before any other function of this API. later, this handle
++ * passed to the API functions.
++ */
++struct al_thermal_sensor_handle {
++	struct al_thermal_sensor_regs __iomem	*regs;
++	uint32_t readout_raw;
++	uint32_t offset;
++	uint32_t multiplier;
++	int ever_valid;
++};
++
++/************************************* API ***********************************/
++
++/**
++ * @brief Initialize a thermal sensor handle structure
++ *
++ * @param thermal_sensor_handle
++ *		an allocated, non-initialized instance.
++ * @param thermal_sensor_reg_base
++ *		the virtual base address of the thermal sensor internal
++ *		registers
++ * @param pbs_regs_base
++ *		the virtual base address of pbs registers
++ *
++ * @return 0 if no error found.
++ */
++int al_thermal_sensor_handle_init(
++	struct al_thermal_sensor_handle	*thermal_sensor_handle,
++	void __iomem			*thermal_sensor_reg_base,
++	void __iomem			*pbs_regs_base);
++
++/**
++ * @brief Set SW digital trimming
++ *
++ * @param thermal_sensor_handle
++ *		thermal_sensor handle
++ * @param trim
++ *		the required auxiliary trimming (process dependent, usually
++ *		obtained from eFuse, default value is 8)
++ */
++void al_thermal_sensor_trim_set(
++	struct al_thermal_sensor_handle *thermal_sensor_handle,
++	unsigned int			trim);
++
++/**
++ * @brief Set low and high temperature thresholds for interrupt generation
++ *
++ * @param thermal_sensor_handle
++ *		thermal_sensor handle
++ * @param low_temp_threshold
++ *		low temperature threshold in celsius degrees
++ *		a value of AL_THERMAL_SENSOR_LOW_THRESHOLD_DISABLE disables
++ *		the threshold
++ * @param high_temp_threshold
++ *		high temperature threshold in celsius degrees
++ *		a value of AL_THERMAL_SENSOR_HIGH_THRESHOLD_DISABLE disables
++ *		the threshold
++ */
++void al_thermal_sensor_threshold_config(
++	struct al_thermal_sensor_handle *thermal_sensor_handle,
++	int				low_temp_threshold,
++	int				high_temp_threshold);
++
++
++/**
++ * @brief Get low and high temperature thresholds for interrupt generation
++ *
++ * @param thermal_sensor_handle
++ *		thermal_sensor handle
++ * @param low_temp_threshold
++ *		pointer for low temperature threshold in celsius degrees
++ *		a value of AL_THERMAL_SENSOR_LOW_THRESHOLD_DISABLE means
++ *		the threshold is disabled. can be NULL.
++ * @param high_temp_threshold
++ *		pointer for high temperature threshold in celsius degrees
++ *		a value of AL_THERMAL_SENSOR_HIGH_THRESHOLD_DISABLE means
++ *		the threshold is disabled. can be NULL.
++ */
++void al_thermal_sensor_threshold_get(
++	struct al_thermal_sensor_handle *thermal_sensor_handle,
++	int				*low_temp_threshold,
++	int				*high_temp_threshold);
++
++
++/**
++ * @brief Power up/down and enable/disable the thermal sensor unit
++ *
++ * @param thermal_sensor_handle
++ *		thermal_sensor handle
++ * @param enable
++ *		Whether to power-up and enable the thermal sensor or to disable
++ *		it and power it down
++ */
++void al_thermal_sensor_enable_set(
++	struct al_thermal_sensor_handle	*thermal_sensor_handle,
++	int				enable);
++
++/**
++ * @brief Determine if the thermal sensor is ready
++ *
++ * @param thermal_sensor_handle
++ *		thermal_sensor handle
++ *
++ * @return non zero if the thermal sensor is ready
++ */
++int al_thermal_sensor_is_ready(
++	struct al_thermal_sensor_handle	*thermal_sensor_handle);
++
++/**
++ * @brief Trigger single sample
++ *
++ * @param thermal_sensor_handle
++ *		thermal_sensor handle
++ */
++void al_thermal_sensor_trigger_once(
++	struct al_thermal_sensor_handle	*thermal_sensor_handle);
++
++/**
++ * @brief Trigger continuous sampling
++ *
++ * @param thermal_sensor_handle
++ *		thermal_sensor handle
++ */
++void al_thermal_sensor_trigger_continuous(
++	struct al_thermal_sensor_handle	*thermal_sensor_handle);
++
++/**
++ * @brief Determine if the thermal sensor readout is valid
++ *
++ * @param thermal_sensor_handle
++ *		thermal_sensor handle
++ *
++ * @return non zero if the thermal sensor readout is valid
++ */
++int al_thermal_sensor_readout_is_valid(
++	struct al_thermal_sensor_handle	*thermal_sensor_handle);
++
++/**
++ * @brief Get the thermal sensor last valid readout
++ *
++ * @param thermal_sensor_handle
++ *		thermal_sensor handle
++ *
++ * @return current thermal sensor readout [degrees celcius]
++ */
++int al_thermal_sensor_readout_get(
++	struct al_thermal_sensor_handle	*thermal_sensor_handle);
++
++#endif
++/** @} end of groupthermal_sensor group */
++
+diff --git a/drivers/thermal/alpine/al_hal_thermal_sensor_regs.h b/drivers/thermal/alpine/al_hal_thermal_sensor_regs.h
+new file mode 100644
+index 000000000..cb98d5542
+--- /dev/null
++++ b/drivers/thermal/alpine/al_hal_thermal_sensor_regs.h
+@@ -0,0 +1,138 @@
++/*******************************************************************************
++Copyright (C) 2015 Annapurna Labs Ltd.
++
++This file may be licensed under the terms of the Annapurna Labs Commercial
++License Agreement.
++
++Alternatively, this file can be distributed under the terms of the GNU General
++Public License V2 as published by the Free Software Foundation and can be
++found at http://www.gnu.org/licenses/gpl-2.0.html
++
++Alternatively, redistribution and use in source and binary forms, with or
++without modification, are permitted provided that the following conditions are
++met:
++
++    *     Redistributions of source code must retain the above copyright notice,
++this list of conditions and the following disclaimer.
++
++    *     Redistributions in binary form must reproduce the above copyright
++notice, this list of conditions and the following disclaimer in
++the documentation and/or other materials provided with the
++distribution.
++
++THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
++ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
++WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
++ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
++(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
++LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
++ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
++SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++*******************************************************************************/
++
++
++#ifndef __AL_THERMAL_SENSE_REGS_H__
++#define __AL_THERMAL_SENSE_REGS_H__
++
++#include "al_hal_plat_types.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++/*
++* Unit Registers
++*/
++
++
++
++struct al_thermal_sensor_unit {
++	uint32_t static_config;         /* Thermal Sensor Static Configu ... */
++	uint32_t threshold_config;      /* Thermal Sensor reporting thre ... */
++	uint32_t dynamic_config;        /* Thermal Sensor flow triggers */
++	uint32_t status;                /* Thermal Sensor Status and Res ... */
++};
++
++struct al_thermal_sensor_regs {
++	struct al_thermal_sensor_unit unit;
++};
++
++
++/*
++* Registers Fields
++*/
++
++
++/**** static_config register ****/
++/* SW digital trimming offset */
++#define THERMAL_SENSE_UNIT_STATIC_CONFIG_TRIM_MASK 0x0000000F
++#define THERMAL_SENSE_UNIT_STATIC_CONFIG_TRIM_SHIFT 0
++/* Power down of the temp sensor */
++#define THERMAL_SENSE_UNIT_STATIC_CONFIG_POWER_DOWN (1 << 4)
++/* Clock enable. Set onlyonce power-down is cleared. */
++#define THERMAL_SENSE_UNIT_STATIC_CONFIG_ENABLE (1 << 5)
++/* Analog vtrim enabling */
++#define THERMAL_SENSE_UNIT_STATIC_CONFIG_CAL (1 << 6)
++/* Reserved */
++#define THERMAL_SENSE_UNIT_STATIC_CONFIG_RSRVD_7 (1 << 7)
++/* Combined digital TRIM in case fuses are used to override the  ... */
++#define THERMAL_SENSE_UNIT_STATIC_CONFIG_CTRIM_MASK 0x00000F00
++#define THERMAL_SENSE_UNIT_STATIC_CONFIG_CTRIM_SHIFT 8
++/* Clock divide ratio for 1uSec local clock needed by the sensor ... */
++#define THERMAL_SENSE_UNIT_STATIC_CONFIG_CLK_RATIO_MASK 0x000FF000
++#define THERMAL_SENSE_UNIT_STATIC_CONFIG_CLK_RATIO_SHIFT 12
++/* PowerUp Time Period before Reset Release */
++#define THERMAL_SENSE_UNIT_STATIC_CONFIG_POWER_UP_COUNT_MASK 0x0FF00000
++#define THERMAL_SENSE_UNIT_STATIC_CONFIG_POWER_UP_COUNT_SHIFT 20
++/* Init Time Period */
++#define THERMAL_SENSE_UNIT_STATIC_CONFIG_INIT_COUNT_MASK 0xF0000000
++#define THERMAL_SENSE_UNIT_STATIC_CONFIG_INIT_COUNT_SHIFT 28
++
++/**** threshold_config register ****/
++/* Threshold for Low-Temp indication and Interrupt assertion */
++#define THERMAL_SENSE_UNIT_THRESHOLD_CONFIG_LOW_TEMP_THRESHOLD_MASK 0x00000FFF
++#define THERMAL_SENSE_UNIT_THRESHOLD_CONFIG_LOW_TEMP_THRESHOLD_SHIFT 0
++/* Reserved */
++#define THERMAL_SENSE_UNIT_THRESHOLD_CONFIG_RSRVD_15_12_MASK 0x0000F000
++#define THERMAL_SENSE_UNIT_THRESHOLD_CONFIG_RSRVD_15_12_SHIFT 12
++/* Threshold for High-Temp indication and Interrupt assertion */
++#define THERMAL_SENSE_UNIT_THRESHOLD_CONFIG_HIGH_TEMP_THRESHOLD_MASK 0x0FFF0000
++#define THERMAL_SENSE_UNIT_THRESHOLD_CONFIG_HIGH_TEMP_THRESHOLD_SHIFT 16
++/* Reserved */
++#define THERMAL_SENSE_UNIT_THRESHOLD_CONFIG_RSRVD_31_28_MASK 0xF0000000
++#define THERMAL_SENSE_UNIT_THRESHOLD_CONFIG_RSRVD_31_28_SHIFT 28
++
++/**** dynamic_config register ****/
++/* Run Once command */
++#define THERMAL_SENSE_UNIT_DYNAMIC_CONFIG_RUN_ONCE (1 << 0)
++/* Run Continuous command. Kept active till cleared by SW. */
++#define THERMAL_SENSE_UNIT_DYNAMIC_CONFIG_KEEP_RUNNING (1 << 1)
++/* Reserved */
++#define THERMAL_SENSE_UNIT_DYNAMIC_CONFIG_RSRVD_31_2_MASK 0xFFFFFFFC
++#define THERMAL_SENSE_UNIT_DYNAMIC_CONFIG_RSRVD_31_2_SHIFT 2
++
++/**** status register ****/
++/* Thermal Sensor read result */
++#define THERMAL_SENSE_UNIT_STATUS_T_RESULT_MASK 0x00000FFF
++#define THERMAL_SENSE_UNIT_STATUS_T_RESULT_SHIFT 0
++/* Temp is below Min. (Clear On Read) */
++#define THERMAL_SENSE_UNIT_STATUS_T_LOW     (1 << 13)
++/* Temp is above Max. (Clear On Read) */
++#define THERMAL_SENSE_UNIT_STATUS_T_HIGH    (1 << 14)
++/* Temp Result Valid . (Clear On Read) */
++#define THERMAL_SENSE_UNIT_STATUS_T_VALID   (1 << 15)
++/* Thermal Sensor Init Done. (4uSec  after T_PWR_OK assertion) */
++#define THERMAL_SENSE_UNIT_STATUS_T_INIT_DONE (1 << 29)
++/* Thermal Sensor powered up (about 50uSec after power up assertion ... */
++#define THERMAL_SENSE_UNIT_STATUS_T_PWR_OK  (1 << 30)
++/* Thermal Sensor is busy (in the middle of conversion sequence) */
++#define THERMAL_SENSE_UNIT_STATUS_T_BUSY    (1 << 31)
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
++
+diff --git a/drivers/thermal/alpine/al_hal_types.h b/drivers/thermal/alpine/al_hal_types.h
+new file mode 100644
+index 000000000..c9e98868c
+--- /dev/null
++++ b/drivers/thermal/alpine/al_hal_types.h
+@@ -0,0 +1,116 @@
++/*******************************************************************************
++Copyright (C) 2015 Annapurna Labs Ltd.
++
++This file may be licensed under the terms of the Annapurna Labs Commercial
++License Agreement.
++
++Alternatively, this file can be distributed under the terms of the GNU General
++Public License V2 as published by the Free Software Foundation and can be
++found at http://www.gnu.org/licenses/gpl-2.0.html
++
++Alternatively, redistribution and use in source and binary forms, with or
++without modification, are permitted provided that the following conditions are
++met:
++
++    *     Redistributions of source code must retain the above copyright notice,
++this list of conditions and the following disclaimer.
++
++    *     Redistributions in binary form must reproduce the above copyright
++notice, this list of conditions and the following disclaimer in
++the documentation and/or other materials provided with the
++distribution.
++
++THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
++ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
++WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
++ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
++(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
++LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
++ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
++SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++*******************************************************************************/
++
++/**
++ * @defgroup group_common HAL Common Layer
++ *  @{
++ * @file   al_hal_types.h
++ *
++ * @brief  macros used by HALs and platform layer
++ *
++ */
++
++#ifndef __AL_HAL_TYPES_H__
++#define __AL_HAL_TYPES_H__
++
++#include "al_hal_plat_types.h"
++#include "al_hal_plat_services.h"
++
++/* *INDENT-OFF* */
++#ifdef __cplusplus
++extern "C" {
++#endif
++/* *INDENT-ON* */
++
++/* Common defines */
++
++#if (!AL_TRUE) || (AL_FALSE)
++#error "AL_TRUE must be non zero and AL_FALSE must be zero"
++#endif
++
++typedef int AL_RETURN;
++
++#if !defined(NULL)
++#define NULL		(void *)0
++#endif
++
++#if !defined(likely)
++#define likely(x)	(__builtin_expect(!!(x), 1))
++#define unlikely(x)	(__builtin_expect(!!(x), 0))
++#endif
++
++
++#ifdef __GNUC__
++#if !defined(__packed)
++#define __packed __attribute__ ((packed))
++#endif
++  /* packed and alinged types */
++#define __packed_a4 __attribute__ ((packed, aligned(4)))
++#define __packed_a8 __attribute__ ((packed, aligned(8)))
++#define __packed_a16 __attribute__ ((packed, aligned(16)))
++
++#else
++#if !defined(__packed)
++#error "__packed is not defined!!"
++#endif
++#endif
++
++#if !defined(__iomem)
++#define __iomem
++#endif
++
++#if !defined(__cache_aligned)
++#ifdef __GNUC__
++#define __cache_aligned __attribute__ ((__aligned__(64)))
++#else
++#define __cache_aligned
++#endif
++#endif
++
++#if !defined(INLINE)
++#ifdef __GNUC__
++#define INLINE inline
++#else
++#define INLINE
++#endif
++#endif
++
++/* *INDENT-OFF* */
++#ifdef __cplusplus
++}
++#endif
++/* *INDENT-ON* */
++/** @} end of Common group */
++#endif				/* __TYPES_H__ */
+diff --git a/drivers/thermal/alpine/al_thermal_main.c b/drivers/thermal/alpine/al_thermal_main.c
+new file mode 100644
+index 000000000..4a5b35fe9
+--- /dev/null
++++ b/drivers/thermal/alpine/al_thermal_main.c
+@@ -0,0 +1,234 @@
++/*
++ * Annapurna Labs thermal driver.
++ *
++ * Copyright (C) 2013 Annapurna Labs
++ *
++ * This software is licensed under the terms of the GNU General Public
++ * License version 2, as published by the Free Software Foundation, and
++ * may be copied, distributed, and modified under those terms.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ * GNU General Public License for more details.
++ *
++ */
++
++#include <linux/err.h>
++#include <linux/of.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/thermal.h>
++#include <linux/of_address.h>
++
++#include "al_hal_thermal_sensor.h"
++
++#define TIMEOUT_MS	1000
++
++int thermal_add_hwmon_sysfs(struct thermal_zone_device *tz);
++void thermal_remove_hwmon_sysfs(struct thermal_zone_device *tz);
++
++struct al_thermal_dev {
++	struct al_thermal_sensor_handle handle;
++};
++
++static inline int thermal_enable(
++	struct al_thermal_sensor_handle *handle)
++{
++	int timeout;
++
++	al_thermal_sensor_enable_set(handle, 1);
++
++	for (timeout = 0; timeout < TIMEOUT_MS; timeout++) {
++		if (al_thermal_sensor_is_ready(handle))
++			break;
++		udelay(1000);
++	}
++	if (timeout == TIMEOUT_MS) {
++		pr_err("%s: al_thermal_sensor_is_ready timed out!\n", __func__);
++		return -ETIME;
++	}
++
++	al_thermal_sensor_trigger_continuous(handle);
++
++	return 0;
++}
++
++static inline int thermal_get_temp(struct thermal_zone_device *thermal, int *temp)
++{
++	struct al_thermal_dev *al_dev = thermal_zone_device_priv(thermal);
++	int timeout;
++	long temp1;
++
++	for (timeout = 0; timeout < TIMEOUT_MS; timeout++) {
++		if (al_thermal_sensor_readout_is_valid(&al_dev->handle))
++			break;
++		udelay(1000);
++	}
++	if (timeout == TIMEOUT_MS) {
++		pr_err("%s: al_thermal_sensor_readout_is_valid timed out!\n",
++				__func__);
++		return -ETIME;
++	}
++
++	temp1 = al_thermal_sensor_readout_get(&al_dev->handle);
++	// when temperature >= 100, alway return 100, but can get real temp with last three digits
++	// cat /sys/class/thermal/thermal_zone0/temp
++	if ( temp1 >= 100 )
++		*temp = 100000 + temp1;
++	else
++		*temp = 1000 * temp1;
++
++	return 0;
++}
++
++static struct thermal_zone_device_ops ops = {
++	.get_temp = thermal_get_temp,
++};
++
++#ifdef CONFIG_PM
++static int al_thermal_suspend(struct device *dev)
++{
++	struct platform_device *pdev = to_platform_device(dev);
++	struct thermal_zone_device *al_thermal = platform_get_drvdata(pdev);
++	struct al_thermal_dev *al_dev = thermal_zone_device_priv(al_thermal);
++
++	/* Disable Annapurna Labs Thermal Sensor */
++	al_thermal_sensor_enable_set(&al_dev->handle, 0);
++
++	pr_info("%s: Suspended.\n", __func__);
++
++	return 0;
++}
++
++static int al_thermal_resume(struct device *dev)
++{
++	struct platform_device *pdev = to_platform_device(dev);
++	struct thermal_zone_device *al_thermal = platform_get_drvdata(pdev);
++	struct al_thermal_dev *al_dev = thermal_zone_device_priv(al_thermal);
++	int err = 0;
++
++	/* Enable Annapurna Labs Thermal Sensor */
++	err = thermal_enable(&al_dev->handle);
++	if (err) {
++		pr_err("%s: thermal_enable failed!\n", __func__);
++		return err;
++	}
++
++	pr_info("%s: Resumed.\n", __func__);
++
++	return 0;
++}
++#endif
++
++static SIMPLE_DEV_PM_OPS(al_thermal_pm_ops, al_thermal_suspend,
++		al_thermal_resume);
++
++static int al_thermal_probe(struct platform_device *pdev)
++{
++	struct thermal_zone_device *al_thermal = NULL;
++	struct al_thermal_dev *al_dev;
++	struct device_node *np = pdev->dev.of_node;
++	struct resource *al_res =
++		platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	void __iomem *thermal_base;
++	void __iomem *pbs_reg_base;
++	int err;
++
++	if (!np) {
++		pr_err("%s: Failed: DT data not available\n", __func__);
++		return -EINVAL;
++	}
++
++	if (!al_res) {
++		pr_err("%s: memory resource missing\n", __func__);
++		return -ENODEV;
++	}
++
++	np = of_find_compatible_node(NULL, NULL, "al,alpine-pbs");
++
++	if (!np) {
++		pr_err("%s: Failed: PBS DT data not available\n", __func__);
++		return -EINVAL;
++	}
++
++	pbs_reg_base = of_iomap(np, 0);
++
++	al_dev = devm_kzalloc(&pdev->dev, sizeof(*al_dev), GFP_KERNEL);
++	if (!al_dev) {
++		pr_err("%s: kzalloc fail\n", __func__);
++		return -ENOMEM;
++	}
++
++	thermal_base = devm_ioremap(&pdev->dev, al_res->start,
++			resource_size(al_res));
++	if (!thermal_base) {
++		pr_err("%s: ioremap failed\n", __func__);
++		return -ENOMEM;
++	}
++
++	err = al_thermal_sensor_handle_init(&al_dev->handle,
++			thermal_base,
++			pbs_reg_base);
++	if (err) {
++		pr_err("%s: al_thermal_sensor_init failed!\n", __func__);
++		return err;
++	}
++
++	err = thermal_enable(&al_dev->handle);
++	if (err) {
++		pr_err("%s: thermal_enable failed!\n", __func__);
++		return err;
++	}
++
++	al_thermal = devm_thermal_of_zone_register(&pdev->dev, 0, al_dev, &ops);
++	if (IS_ERR(al_thermal)) {
++		pr_err("%s: thermal zone device is NULL\n", __func__);
++		err = PTR_ERR(al_thermal);
++		return err;
++	}
++
++	if (thermal_add_hwmon_sysfs(al_thermal) < 0)
++		pr_warn("%s: could not add hwmon sysfs\n", __func__);
++
++	platform_set_drvdata(pdev, al_thermal);
++
++	pr_info("%s: Thermal Sensor Loaded at: 0x%p.\n",
++			__func__, thermal_base);
++
++	return 0;
++}
++
++static void al_thermal_exit(struct platform_device *pdev)
++{
++	struct thermal_zone_device *al_thermal = platform_get_drvdata(pdev);
++	struct al_thermal_dev *al_dev = thermal_zone_device_priv(al_thermal);
++
++	thermal_remove_hwmon_sysfs(al_thermal);
++	thermal_zone_device_unregister(al_thermal);
++	platform_set_drvdata(pdev, NULL);
++
++	al_thermal_sensor_enable_set(&al_dev->handle, 0);
++}
++
++static const struct of_device_id al_thermal_id_table[] = {
++	{ .compatible = "al,alpine-thermal" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, al_thermal_id_table);
++
++static struct platform_driver al_thermal_driver = {
++	.probe = al_thermal_probe,
++	.remove = al_thermal_exit,
++	.driver = {
++		.name = "al_thermal",
++		.owner = THIS_MODULE,
++		.pm = &al_thermal_pm_ops,
++		.of_match_table = of_match_ptr(al_thermal_id_table),
++	},
++};
++
++module_platform_driver(al_thermal_driver);
++
++MODULE_DESCRIPTION("Annapurna Labs thermal driver");
++MODULE_LICENSE("GPL");
+-- 
+2.47.3
+

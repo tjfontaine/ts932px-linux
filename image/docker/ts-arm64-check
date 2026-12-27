@@ -1,0 +1,22 @@
+#!/bin/sh
+# ts-arm64-check <image> [command...]: does a container image run on this CPU? The TS-932PX has
+# Cortex-A57 cores (ARMv8.0-A: no LSE atomics, no v8.2 FP16/dot-product); images built for
+# v8.2+ (e.g. -march=armv8.2-a, or Go/Rust with LSE forced) die with SIGILL (exit 132) on the
+# first such instruction. Runs the image's default command (or the one given) with --help-ish
+# arguments for up to 60 s and reports SIGILL from the exit status and the kernel log.
+#   exit 0 = ran (any exit other than a signal), 1 = SIGILL seen, 2 = could not run
+set -u
+IMG=${1:?image}; shift
+since=$(cut -d. -f1 /proc/uptime)
+docker image inspect "$IMG" >/dev/null 2>&1 || { echo "image $IMG not present (docker load or pull it first)"; exit 2; }
+echo "image $IMG: $(docker image inspect -f '{{.Os}}/{{.Architecture}}{{if .Variant}}/{{.Variant}}{{end}}' "$IMG")"
+rc=0; timeout 90 docker run --rm --network none --memory 512m "$IMG" "$@" > /tmp/arm64-check.out 2>&1 || rc=$?
+tail -5 /tmp/arm64-check.out
+ill=$(dmesg | awk -v s="$since" '{t=$2; gsub(/[\[\]]/,"",t)} t+0 >= s && /undefined instruction|Illegal instruction|SIGILL/' | tail -3)
+if [ $rc = 132 ] || [ -n "$ill" ]; then
+  echo "SIGILL: $IMG uses instructions the Cortex-A57 (ARMv8.0) lacks (rc=$rc) $ill"; exit 1
+fi
+case $rc in 124) echo "ran for 90 s without SIGILL (timed out; long-running service): ok"; exit 0 ;;
+  12[5-7]) echo "could not run (rc=$rc)"; exit 2 ;; esac
+[ $rc -gt 128 ] && { echo "killed by signal $((rc - 128)) (not SIGILL)"; exit 2; }
+echo "ran, exit $rc, no SIGILL: ok"; exit 0

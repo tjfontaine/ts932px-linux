@@ -1,0 +1,40 @@
+Last build: 2026-12-07 with build.sh on Debian 13, aarch64-linux-gnu-gcc (Debian 14.2.0-19) 14.2.0; rebuild in the default workdir (patches re-applied, objects reused where unchanged).
+
+kernel: 7.3.8-qnap-ts932px+ (v7.3.8 + 20 patches)
+warnings by file:
+      8 drivers/net/ethernet/amazon/al_eth/al_eth_group_lm.c -Wimplicit-fallthrough=
+      7 drivers/net/ethernet/amazon/al_eth/al_init_eth_lm.c -Wimplicit-fallthrough=
+      7 drivers/net/ethernet/amazon/al_eth/al_eth_main.c -Wmissing-prototypes
+      3 drivers/net/ethernet/amazon/al_eth/al_hal_udma_config.c -Wmissing-prototypes
+      2 drivers/net/ethernet/amazon/al_eth/alpine_group_lm.c -Wmissing-prototypes
+      2 drivers/net/ethernet/amazon/al_eth/al_eth_sysfs.c -Wmissing-prototypes
+      1 printk.h -Wimplicit-fallthrough=
+      1 drivers/net/ethernet/amazon/al_eth/al_hal_serdes_25g.c -Wframe-larger-than=
+      1 drivers/net/ethernet/amazon/al_eth/al_eth_main.c -Wunused-function
+dtc warnings:
+arch/arm64/boot/dts/amazon/alpine-v2.dtsi:166.23-181.5: Warning (interrupt_provider): /soc/msix@fbe00000: Missing '#interrupt-cells' in interrupt provider
+
+sizes:
+  16263176	Image
+  7037681	Image.gz
+  5307	dtbs/qnap-ts832x.dtb
+  9486	dtbs/qnap-ts932px.dtb
+  2969856	modules-7.3.8-qnap-ts932px+.tar.xz
+  7037745	uImage
+modules: 118
+Image header: magic ARM\x64, text_offset 0, image_size 16711680, flags 0xa (LE, 4K pages, placement anywhere)
+built-in firmware: rtl_nic/rtl8125a-3.fw, rtl_nic/rtl8125b-2.fw (linux-firmware a77c4f61)
+  Image Name:   Linux 7.3.8-qnap-ts932px+
+  Created:      Mon Dec  7 22:02:10 2026
+  Image Type:   AArch64 Linux Kernel Image (gzip compressed)
+  Data Size:    7037681 Bytes = 6872.74 KiB = 6.71 MiB
+  Load Address: 04200000
+  Entry Point:  04200000
+
+SHA256SUMS:
+  a7cb5603eb4e9c6e5702bc5e26a99f5ab265be81312c364d282aa2efefd098ef  Image
+  c23fef105e295d5fa319af6e24abbc83f180e3f70569cec55047c531a158a422  Image.gz
+  d97b255a668b04fe3d1b2fa65b866d5182aef7ab2b64693643fcbe5fc7e867ad  dtbs/qnap-ts832x.dtb
+  e6d563680c9666c145bfd35001ac5dbbac06021e2d6647486ef4eed3e2d6c0dc  dtbs/qnap-ts932px.dtb
+  c07494a842bf7ed4078e270f057e638b80719794dcc7e1fbe1d7f73fcac67056  modules-7.3.8-qnap-ts932px+.tar.xz
+  69f217af5ed393423d7d30b11e754af3a75b237c7340c03cd18fd7b17c115fe0  uImage

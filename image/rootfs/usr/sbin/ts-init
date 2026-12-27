@@ -1,0 +1,136 @@
+#!/bin/busybox sh
+# ts-init: PID 1 of the TS-932PX A/B system image, exec'd by the initramfs's switch_root.
+# The initramfs has already: picked and counted the slot (/run/ts-slot, /run/ts-trial on a trial),
+# mounted the read-only image under a tmpfs overlay as /, mounted the state partition at
+# /run/ts/state (if there is one), and moved /dev, /proc, /sys and /run here. It hands over the
+# watchdog open on fd 3: this script must keep petting it, or the board resets into QTS.
+#
+# Here: persistent bits from the state partition, network + key-only SSH, SATA/ZFS modules, fan
+# policy, the disk logger (same log slot as the initramfs), the health check (marks a trial slot
+# good when every ts-status check is green), and PID 1's loop: pet the watchdog until the
+# deadline, which `touch /run/keep` extends (auto-return to QTS, as in the initramfs). A system the QTS
+# hook booted (ts.jump= on the cmdline) drops the deadline once ts-health has written boot-ok.
+# If this script exits, the kernel panics and restarts into QTS: a broken image falls back.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+LOG=/run/boot.log; TS_WHO=ts-init
+. /usr/lib/ts932px/ts-lib.sh
+KEEP_MIN=$(cat /etc/ts932px/keep_min 2>/dev/null)
+case $KEEP_MIN in ''|*[!0-9]*) KEEP_MIN=20 ;; esac   # a non-numeric value must not make PID 1 exit (review finding 9)
+SLOT=$(cat /run/ts-slot 2>/dev/null)
+say "image $(cat /usr/lib/ts932px/VERSION) up from slot ${SLOT:-?}$( [ -e /run/ts-trial ] && echo ' (trial)'); kernel $(uname -r)"
+
+# 1. Watchdog: inherited on fd 3 from the initramfs (switch_root keeps open fds).
+WD=0
+if [ "$(readlink /proc/self/fd/3 2>/dev/null)" = /dev/watchdog ]; then
+  WD=1; echo -n 1 >&3; say "watchdog: held by init (fd 3 inherited across switch_root)"
+elif command exec 3>/dev/watchdog; then
+  WD=1; echo -n 1 >&3; say "watchdog: held by init (opened again by ts-init)"
+else
+  say "watchdog: not held ($(readlink /proc/self/fd/3 2>&1))"
+fi
+pet() { [ $WD = 1 ] && echo -n 1 >&3; }
+# busybox reboot/halt/poweroff (no -f) signal PID 1: TERM, USR1, USR2. All three restart the box (back
+# to QTS): never a power-off, which nobody could undo remotely (the kernel does the same, patch 0025).
+trap 'say "reboot requested"; sync; reboot -f' TERM
+trap 'say "halt/poweroff requested: restarting instead (no power-off on this box)"; sync; reboot -f' USR1 USR2
+
+mkdir -p /dev/pts /dev/shm /tmp
+mountpoint -q /dev/pts || mount -t devpts devpts /dev/pts
+mount -t tmpfs -o mode=1777 tmpfs /tmp
+mountpoint -q /sys/fs/pstore || mount -t pstore pstore /sys/fs/pstore 2>/dev/null
+hostname ts932px-linux
+
+# 2. State: only these persist (bind mounts from the state partition); the rest of / is a tmpfs
+#    overlay that is gone at the next boot.
+S=/run/ts/state
+if mountpoint -q $S; then
+  mkdir -p $S/dropbear $S/log $S/ts932px
+  mount --bind $S/dropbear /etc/dropbear
+  mount --bind $S/log /var/log
+  mount --bind $S/ts932px /var/lib/ts932px
+  say "state: $(df -h $S | awk 'NR==2 {print $1, $3 " used of " $2}')"
+else
+  say "state: not mounted; host keys and logs are volatile this boot"
+fi
+pet
+
+# 2b. kdump: load the capture kernel (this image's plain Image + initramfs) into the crashkernel=
+#     reservation. On a panic the kernel kexecs into it without a reset (RAM kept); the initramfs
+#     sees /proc/vmcore, saves it compressed to ts-state with this slot's makedumpfile, and restarts.
+#     crash_kexec_post_notifiers on the cmdline lets ramoops record the panic log first (fallback).
+kdump_load() {
+  [ "$(cat /sys/kernel/kexec_crash_size 2>/dev/null || echo 0)" -gt 0 ] || { say "kdump: no crashkernel= reservation"; return; }
+  [ -r /boot/Image.kdump ] || { say "kdump: no /boot/Image.kdump in this image"; return; }
+  c=$(sed 's/crashkernel=[^ ]*//; s/crash_kexec_post_notifiers//; s/ts\.slot=[^ ]*//; s/watchdog\.open_timeout=[^ ]*//' /proc/cmdline)
+  c="$c ts.kdump=$(cat /run/ts-slot) nr_cpus=1 maxcpus=1 reset_devices watchdog.open_timeout=600"
+  # the capture kernel's log to the netconsole listener too, if one is configured on ts-state
+  [ -s /var/lib/ts932px/netconsole ] && c="$c ts.netcon=$(head -1 /var/lib/ts932px/netconsole | tr -s ' ' ',')"
+  if kexec -s -p /boot/Image.kdump --initrd=/boot/initramfs.cpio.gz --append="$c" 2>>$LOG; then
+    say "kdump: capture kernel loaded ($(cat /sys/kernel/kexec_crash_loaded) $(( $(cat /sys/kernel/kexec_crash_size) >> 20 )) MiB)"
+  else
+    say "kdump: kexec -s -p failed"
+  fi
+}
+# In a child: kexec -s -p reads ~40 MB from the image and must not hold PID 1 (review finding 7).
+kdump_load &
+
+# 3. Network and SSH (Debian's dropbear; key only, host keys made on first use).
+net_sysctls
+# QNAP's own MACs for the al_eth ports from ts-state (a native boot comes up with U-Boot's): before
+# netup, which then restarts DHCP on a port whose address changed (ts-lib.sh).
+net_macs
+# -k: no remote forwards; local forwards allowed (no -j) for the metrics tunnel from the build host, limited
+# to metrics and, for Steward only, the three service backends by permitopen= on the key.
+dropbear -R -s -g -k -p 22 -P /run/dropbear.pid && say "dropbear listening on 22 (key only)"
+netup &
+# netconsole (optional, /var/lib/ts932px/netconsole on ts-state): once the port has had time to link
+[ -s /var/lib/ts932px/netconsole ] && ( sleep 20; netcon $(head -1 /var/lib/ts932px/netconsole) ) &
+pet
+
+# 4. Modules: SATA (the initramfs loaded them already; modprobe is a no-op then), ZFS. In a child, so
+#    PID 1 keeps petting while the ZFS module loads (review finding 7). Nothing imports a pool here.
+( for m in ahci_alpine ahci; do modprobe $m 2>>$LOG; done
+  if modprobe zfs 2>>$LOG; then say "zfs: module $(cat /sys/module/zfs/version 2>/dev/null) loaded"
+  else say "zfs: modprobe failed"; fi
+  touch /run/ts-modules.done ) &
+
+# 5. Fan policy, disk logger, health check.
+setsid fand >/dev/null 2>&1 &
+say "fand started"
+disklog &
+setsid ts-health >/dev/null 2>&1 &
+# NAS services (pool import, zed, crond, smartd, node_exporter, smbd): nas/rootfs/usr/local/sbin/ts-services
+[ -x /usr/local/sbin/ts-services ] && { setsid ts-services >/dev/null 2>&1 & say "ts-services started"; }
+setsid cttyhack sh -l >/dev/null 2>&1 &
+pet
+
+# 6. PID 1's loop.
+deadline=$(cat /run/ts/deadline 2>/dev/null)
+[ -n "$deadline" ] || deadline=$(( $(cut -d. -f1 /proc/uptime) + KEEP_MIN * 60 ))
+say "init up; auto-return to QTS at uptime $deadline s unless /run/keep is touched"
+while :; do
+  now=$(cut -d. -f1 /proc/uptime)
+  if [ -e /run/keep ]; then
+    # recovery mode (ts.recovery=1, booted by U-Boot from NAND): no QTS to return to, no deadline
+    rm -f /run/keep
+    [ -n "${settled:-}" ] || grep -qw 'ts.recovery=1' /proc/cmdline || { deadline=$(( now + KEEP_MIN * 60 )); say "deadline extended to uptime $deadline s"; }
+  fi
+  # Booted by the QTS hook (ts.jump=<nonce>) and healthy for 600 s (ts-health wrote boot-ok): this is
+  # the system now, not an attempt, so the 20-minute auto-return ends (the watchdog stays).
+  if [ -z "${settled:-}" ] && [ -e /run/ts-boot-ok ] && grep -q 'ts\.jump=' /proc/cmdline; then
+    settled=1; deadline=999999999; say "booted by the QTS hook and healthy: no auto-return from now on"
+  fi
+  if [ -e /run/wd-starve ]; then
+    # Test hook (watchdog -> kdump test): stop petting, as a wedged PID 1 would.
+    [ -z "${starving:-}" ] && { starving=1; say "wd-starve: not petting the watchdog (test)"; sync; }
+  elif [ $now -lt $deadline ]; then
+    pet
+  elif [ -z "${returning:-}" ]; then
+    # Deliberate return: a clean restart (a starved watchdog now means a crash dump); the watchdog
+    # stays the backstop if the restart hangs (review finding 9).
+    returning=1; say "no keep-alive for ${KEEP_MIN} min: restarting into QTS"
+    cp $LOG /var/log/boot-last.log 2>/dev/null; sync
+    reboot -f
+  fi
+  sleep 5
+done

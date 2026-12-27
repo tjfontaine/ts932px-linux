@@ -1,0 +1,7 @@
+1092:configure:65919: result: kernel_neon_* with state
+1563:zfs_cv_kernel_kernel_neon_license_1283928262=no
+1564:zfs_cv_kernel_kernel_neon_state_license_1283928262=yes
+                 U kernel_neon_begin
+                 U kernel_neon_end
+0x922aa39e	kernel_neon_begin	vmlinux	EXPORT_SYMBOL	
+0x507ef426	kernel_neon_end	vmlinux	EXPORT_SYMBOL	

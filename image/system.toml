@@ -1,0 +1,120 @@
+# image/system.toml: the TS-932PX system release, declared in one place (plan R3,
+# docs/hosts/qnap-image-build-plan.md). image/build-image.sh is the executor of this file: it holds
+# no package names, file pins, sizes or command lists of its own.
+#
+# What goes where:
+#   - this file: what the release is made of (package groups, which pinned files go in, the
+#     filesystem, accounts, boot files, the commands that must exist);
+#   - ../inputs.lock: exact pins (URLs + SHA-256, the Debian snapshot, the kernel commit);
+#   - debian.lock: generated, the resolved Debian package set (versions + SHA-256);
+#   - never here: anything private (MACs, addresses, keys). The SSH key is the KEYS= input.
+# Read by tools/ts-inputs (`ts-inputs system KEY`).
+
+[release]
+name = "ts932px"
+# Appended to the version string (ts932px-<commit time>-<rev>[-dirty]-<label>); build-image.sh's
+# third argument still overrides it for a one-off build.
+label = ""
+hostname = "ts932px-linux"
+
+# Debian trixie (arm64) packages extracted into the image (mmdebstrap --variant=extract, their
+# dependencies come along, no maintainer scripts run). Groups are concatenated in this order.
+# Suite, snapshot and architecture are pins: ../inputs.lock [debian].
+[packages]
+core = [
+  "libc6", "busybox-static", "dropbear-bin", "kmod", "util-linux", "e2fsprogs", "gdisk",
+  "smartmontools", "ethtool", "pciutils", "hdparm", "libtirpc3t64",
+  # kdump: kexec_file_load of the capture kernel (ts-init) and makedumpfile, run from this image by
+  # the capture initramfs (chroot) to save /proc/vmcore compressed to ts-state.
+  "kexec-tools", "makedumpfile",
+  # Debug tooling in every image (TJ, 2026-12-08): drgn and gdb against /proc/kcore with the
+  # vmlinux kept on ts-state; bpftrace and trace-cmd for tracepoints/kprobes.
+  "python3-drgn", "gdb", "bpftrace", "trace-cmd",
+]
+# The NAS role (milestone 2; hook 1 in nas/HOOKS.md). Samba is an app (nas/apps/samba, own life cycle).
+nas = [
+  # Metrics: node_exporter (its zfs collector reads /proc/spl/kstat/zfs) plus our textfile metrics.
+  "prometheus-node-exporter",
+  # Clock: the RTC holds QTS's local time and the box has no other time source (logbook 1h).
+  "chrony",
+  # Failure drills: disk and network throughput.
+  "fio", "iperf3",
+  # Container runtime dependencies (Docker CE itself is the "docker" group below): iptables-nft and
+  # nftables for its firewall rules, libseccomp2 for runc, libsystemd0 (linked by dockerd),
+  # ca-certificates for registry TLS, pigz/xz for layer extraction, tini for `--init`.
+  "iptables", "nftables", "libseccomp2", "libsystemd0", "ca-certificates", "pigz", "tini", "xz-utils",
+]
+
+# Pinned files (../inputs.lock groups) extracted into the root, in this order, after Debian.
+[extract]
+# OpenZFS 2.4.5 userspace from sid (the kernel modules are built by image/build-zfs.sh from the
+# lock's zfs-source group).
+zfs = "zfs-userspace"
+# makedumpfile 1.8.0 from sid replaces trixie's 1.7.6, which can't find free pages on a 7.x kernel
+# (--mem-usage on the box: FREE 0, 11.4 GB "kernel data" vs 560 MB with 1.8.0).
+sid_extra = "sid-extra"
+# zed and its zedlets (whole package) and zinject (only the binary, from zfs-test): nas/install-nas.sh.
+zfs_nas = "zfs-nas"
+# Docker CE + containerd + compose from Docker's repository: image/docker/install-docker.sh.
+docker = "docker"
+
+[zfs]
+version = "2.4.5"
+# ARC at most 8 GiB of the 16 GiB (the logbook's ZFS notes).
+arc_max = 8589934592
+
+[accounts]
+# /etc/passwd, /etc/shadow, /etc/group of the image (no passwords; root logs in by key only).
+passwd = [
+  "root:x:0:0:root:/root:/bin/sh",
+  "sshd:x:100:65534::/run/sshd:/usr/sbin/nologin",
+  "nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin",
+]
+shadow = ["root:*:20000:0:99999:7:::", "sshd:!:20000::::::", "nobody:!:20000::::::"]
+group = ["root:x:0:", "disk:x:6:", "nogroup:x:65534:"]
+# NAS role accounts (no login, no password) that own the datasets; the Samba container maps its
+# users to the same uids. family can read media (group media). name:uid, uid = gid.
+nas_roles = ["family:1001", "pvebackup:1002", "media:1003", "cameras:1004"]
+docker_gid = 999
+
+[ssh]
+# Local forwards only to the metrics ports the monitoring tunnel uses (node_exporter 9100, dockerd
+# metrics 9323, 1338); dropbear 2025.89 honours permitopen= (tested on the box 2026-12-09).
+permitopen = ["127.0.0.1:9100", "127.0.0.1:9323", "127.0.0.1:1338"]
+# Optional: allow a specific pinned SSH key fingerprint to forward to extra service backends.
+steward_fingerprint = ""
+steward_backends = []
+
+[boot]
+# Built with every image and carried inside it under /boot (versioned together).
+cmdline = "kexec-mod-qts42/cmdline"
+jump = "kexec-mod-qts42/jump.sh"
+kexec = "kexec"                                    # ../inputs.lock group
+initramfs_modules = ["libahci", "ahci", "ahci_alpine"]   # drivers/ata, loaded by the initramfs
+
+[image]
+fs = "erofs"
+compress = "lz4hc,12"
+uuid = "7e5c932f-0000-4000-8000-000000000000"
+# Every command our scripts call must exist in the image (a missing pgrep once failed a health
+# check on the box: the qemu rig's SSH-only health mode had skipped that line).
+require_commands = [
+  "sh", "busybox", "dropbear", "udhcpc", "ip", "modprobe", "setsid", "cttyhack", "mountpoint",
+  "flock", "mount", "umount", "sync", "reboot", "dd", "sha256sum", "head", "od", "stat", "chroot",
+  "blockdev", "blkid", "sgdisk", "mkfs.ext4", "df", "awk", "sed", "grep", "tr", "cut", "ps",
+  "timeout", "hexdump", "hostname", "dmesg", "readlink", "kill", "sleep", "tee", "ts-status",
+  "ts-slot", "ts-boot-record", "ts-health", "ts-update", "fand", "ts-mcu", "zpool", "zfs", "smartctl",
+]
+# ... and every command the NAS scripts call (checked by nas/install-nas.sh).
+require_commands_nas = [
+  "zpool", "zfs", "zed", "zinject", "zgenhostid", "hostid", "wipefs", "blkid", "sgdisk", "cmp",
+  "mktemp", "stat", "od", "dd", "awk", "sed", "sort", "sha256sum", "timeout", "python3", "smartctl",
+  "smartd", "crond", "chronyd", "chronyc", "prometheus-node-exporter", "fio", "iperf3", "mountpoint",
+  "ts-testdata", "ts-diskids", "ts-zpool-create", "ts-zpool-import", "ts-zfs-layout", "ts-zfs-snap",
+  "ts-zfs-scrub", "ts-zfs-repl", "ts-nas-metrics", "ts-services", "ts-apps", "flock", "wget",
+]
+# ... and the container runtime (checked by image/docker/install-docker.sh).
+require_commands_docker = [
+  "dockerd", "docker", "containerd", "containerd-shim-runc-v2", "runc", "tini-static",
+  "docker-proxy", "iptables", "nft",
+]

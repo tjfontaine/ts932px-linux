@@ -1,0 +1,20 @@
+[DEFAULT]
+pre = setup
+quiet = False
+pre_user = root
+user = root
+timeout = 1800
+post_user = root
+post = cleanup
+failsafe_user = root
+failsafe = callbacks/zfs_failsafe
+outputdir = /var/tmp/test_results
+tags = ['functional']
+
+[tests/functional/cli_root/zfs_load-key]
+tests = ['zfs_load-key_all', 'zfs_load-key_location', 'zfs_load-key_recursive']
+tags = ['functional', 'cli_root', 'zfs_load-key']
+
+[tests/functional/rsend]
+tests = ['recv_dedup_encrypted_zvol', 'send-wR_encrypted_zvol', 'send_encrypted_hierarchy']
+tags = ['functional', 'rsend']

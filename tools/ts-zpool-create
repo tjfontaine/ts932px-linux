@@ -1,0 +1,186 @@
+#!/bin/sh
+# ts-zpool-create: create the NAS pool (raidz2) on the data partitions of the named HDDs.
+# Runs ON THE BOX under the A/B system image (busybox sh; installed as /usr/local/sbin/ts-zpool-create).
+#
+#   ts-zpool-create [options] DISK...            dry run (default): checks everything, prints the plan
+#   ts-zpool-create --confirm <pool> [...] DISK... does it; <pool> must repeat the pool name
+#
+# DISK is a whole-disk by-id name as `ts-diskids list` prints it (ata-<model>_<serial>, with or
+# without /dev/disk/by-id/). Only partition --part (default 3, the freed QTS data partition) of
+# each named disk is used; QTS's system partitions (1, 2, 4, 5: md9, md256, md13, md321/322) must
+# stay intact until milestone 3, and the script proves it by fingerprinting them before and after.
+#
+# Options:
+#   --pool NAME       pool name (default tank)
+#   --layout L        raidz2 (default) | raidz3 | raidz1 (raidz1 needs --i-accept-raidz1)
+#   --part N          partition number on every disk (default 3)
+#   --expect N        number of disks required (default 5)
+#   --min-bytes B     smallest acceptable partition (default 1 TiB)
+#   --clear-md        the partition may carry an old md (QTS RAID) superblock: erase only that signature
+#   --clear-zfs       the partition may carry an old ZFS label (a drill re-create): labelclear it
+#   --compatibility C pool compatibility=C (e.g. openzfs-2.3); default: none, the full 2.4 feature set
+#                     (TJ, 2026-12-08; docs/hosts/qnap-zfs-features.md "Decided")
+#   --no-datasets     don't apply /etc/ts932px/datasets.conf after creating the pool
+#   --allow-ssd       accept non-rotational disks (test rigs only)
+# Refuses (exit 2) when any check fails; nothing is written on a dry run or a refusal.
+# Never touches: a disk with ts-boot/ts-sys-*/ts-state partitions or the log GUID, any partition but
+# --part, a partition that is mounted, held (md/dm), swap, or carries any other signature.
+set -u
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+TS_WHO=ts-zpool-create
+. /usr/lib/ts932px/nas-lib.sh
+POOL=tank; LAYOUT=raidz2; PART=3; EXPECT=5; MINB=$((1 << 40)); CONFIRM=; CLEAR_MD=0; CLEAR_ZFS=0
+DATASETS=1; ALLOW_SSD=0; RZ1_OK=0; COMPAT=
+LOG_GUID=c93d9e8c-4f21-4324-86bb-ff1171047550     # the SSD log region (common/ts-lib.sh)
+die() { echo "ts-zpool-create: $*" >&2; exit 2; }
+while [ $# -gt 0 ]; do
+  case $1 in
+    --pool) POOL=${2:?}; shift ;;
+    --layout) LAYOUT=${2:?}; shift ;;
+    --part) PART=${2:?}; shift ;;
+    --expect) EXPECT=${2:?}; shift ;;
+    --min-bytes) MINB=${2:?}; shift ;;
+    --compatibility) COMPAT=${2:?}; shift ;;
+    --confirm) CONFIRM=${2:?}; shift ;;
+    --clear-md) CLEAR_MD=1 ;;
+    --clear-zfs) CLEAR_ZFS=1 ;;
+    --no-datasets) DATASETS=0 ;;
+    --allow-ssd) ALLOW_SSD=1 ;;
+    --i-accept-raidz1) RZ1_OK=1 ;;
+    -h|--help) sed -n '2,/^set -u/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
+    -*) die "unknown option $1" ;;
+    *) break ;;
+  esac
+  shift
+done
+[ $# -ge 1 ] || die "name the disks (ts-diskids list shows them)"
+case $POOL in [a-z]*) ;; *) die "pool name must start with a lower-case letter" ;; esac
+case $LAYOUT in raidz2|raidz3) ;; raidz1) [ $RZ1_OK = 1 ] || die "raidz1 survives one failure only (old disks): add --i-accept-raidz1" ;; *) die "layout $LAYOUT not supported" ;; esac
+case $PART in [1-9]|[1-9][0-9]) ;; *) die "bad --part" ;; esac
+[ "$PART" = 3 ] || echo "WARNING: --part $PART: only partition 3 is the freed data partition on these disks" >&2
+[ -z "$CONFIRM" ] || [ "$CONFIRM" = "$POOL" ] || die "--confirm must repeat the pool name ($POOL)"
+[ "$(id -u)" = 0 ] || die "run as root"
+
+bad=0; nok() { echo "  REFUSE: $*"; bad=1; }
+W=$(mktemp -d /tmp/ts-zpool-create.XXXXXX); trap 'rm -rf "$W"' EXIT
+
+echo "== ts-zpool-create: pool $POOL, $LAYOUT over partition $PART of $# disks ($([ -n "$CONFIRM" ] && echo CONFIRMED || echo dry run))"
+# Environment.
+[ -c /dev/zfs ] || nok "/dev/zfs missing (zfs module not loaded)"
+nas_state_ok || nok "ts-state is not mounted at /var/lib/ts932px: the cachefile, hostid and keys would be lost at reboot"
+[ $# = "$EXPECT" ] || nok "$# disks named, $EXPECT expected (--expect)"
+zpool list -H -o name 2>/dev/null | grep -qx "$POOL" && nok "pool $POOL is already imported"
+ts-diskids links
+zpool import -d /dev/disk/by-id > "$W/importable" 2>&1
+grep -q '^ *pool: ' "$W/importable" && nok "importable pool(s) already on these disks: $(sed -n 's/^ *pool: //p' "$W/importable" | xargs) (zpool import -d /dev/disk/by-id)" && [ $CLEAR_ZFS = 1 ] && echo "  (--clear-zfs labelclears only partitions named here; export/destroy other pools by hand)"
+
+# Disks.
+seen=; vdevs=; sizes=
+printf '  %-44s %-5s %-4s %-14s %-16s %s\n' "disk (by-id)" dev rot "part bytes" "signature" verdict
+for d in "$@"; do
+  d=${d#/dev/disk/by-id/}
+  case $d in *-part[0-9]*) nok "$d: name a whole disk, not a partition"; continue ;; esac
+  case $d in ata-*|scsi-*) ;; *) nok "$d: not a by-id disk name (ts-diskids list)"; continue ;; esac
+  [ -L "/dev/disk/by-id/$d" ] || { nok "$d: no such disk"; continue; }
+  s=$(readlink -f "/dev/disk/by-id/$d"); s=${s##*/}
+  [ "$(ts-diskids name "$s")" = "$d" ] || { nok "$d: by-id link and disk identity disagree ($s)"; continue; }
+  case " $seen " in *" $s "*) nok "$d: named twice"; continue ;; esac
+  seen="$seen $s"
+  v=ok
+  # Never the system SSD: GPT names of the A/B layout, or the log region's partition GUID.
+  for p in /sys/block/$s/$s[0-9]*; do
+    [ -e "$p" ] || continue
+    pn=$(sed -n 's/^PARTNAME=//p' "$p/uevent")
+    case $pn in ts-boot|ts-sys-a|ts-sys-b|ts-state) v="system disk (partition $pn)" ;; esac
+    pu=$(blkid -p -s PART_ENTRY_UUID -o value "/dev/${p##*/}" 2>/dev/null | tr A-F a-f)
+    [ "$pu" = "$LOG_GUID" ] && v="system disk (log region)"
+    grep -q "^/dev/${p##*/} " /proc/mounts && v="partition ${p##*/} is mounted"
+  done
+  [ "$v" = ok ] || { nok "$d ($s): $v"; continue; }
+  rot=$(cat /sys/block/$s/queue/rotational)
+  [ "$rot" = 1 ] || [ $ALLOW_SSD = 1 ] || { nok "$d ($s): not rotational (an SSD); --allow-ssd is for test rigs"; continue; }
+  P=/sys/block/$s/$s$PART
+  [ -d "$P" ] || { nok "$d ($s): no partition $PART"; continue; }
+  dev=/dev/$s$PART
+  start=$(cat "$P/start"); size=$(cat "$P/size"); bytes=$((size * 512))
+  [ $((start % 8)) = 0 ] || v="partition $PART not 4 KiB aligned (start $start)"
+  [ "$bytes" -ge "$MINB" ] || v="partition $PART only $bytes bytes (--min-bytes $MINB)"
+  [ -n "$(ls "$P/holders" 2>/dev/null)" ] && v="partition $PART is held by $(ls "$P/holders" | xargs)"
+  grep -q "^$dev " /proc/swaps && v="partition $PART is swap"
+  grep -Eq "(^| )$s$PART\[" /proc/mdstat 2>/dev/null && v="partition $PART is in a running md array"
+  grep -q "^$dev " /proc/mounts && v="partition $PART is mounted"
+  # Signatures (low-level probe, no cache): none, or an old md / ZFS label the operator named.
+  sig=$(blkid -p -o value -s TYPE "$dev" 2>/dev/null); sig=${sig:-none}
+  [ -n "$(wipefs -n -q "$dev" 2>/dev/null | head -1)" ] && [ "$sig" = none ] && sig=other
+  case $sig in
+    none) ;;
+    linux_raid_member) [ $CLEAR_MD = 1 ] || v="old md superblock (QTS RAID): --clear-md erases only that signature" ;;
+    zfs_member) [ $CLEAR_ZFS = 1 ] || v="ZFS label present (an earlier pool): --clear-zfs" ;;
+    *) v="carries a $sig signature: refusing" ;;
+  esac
+  printf '  %-44s %-5s %-4s %-14s %-16s %s\n' "$d" "$s" "$rot" "$bytes" "$sig" "$v"
+  [ "$v" = ok ] || { nok "$d: $v"; continue; }
+  echo "$s $dev $sig $d" >> "$W/disks"
+  vdevs="$vdevs /dev/disk/by-id/$d-part$PART"; sizes="$sizes $bytes"
+done
+# Sizes within 1 % of each other (the pool uses the smallest).
+if [ -n "$sizes" ]; then
+  min=$(echo $sizes | tr ' ' '\n' | sort -n | head -1); max=$(echo $sizes | tr ' ' '\n' | sort -n | tail -1)
+  [ $(( (max - min) * 100 )) -le "$min" ] || nok "partition sizes differ by more than 1 % ($min..$max)"
+fi
+
+case $COMPAT in ''|*[!a-z0-9.,/_-]*) [ -z "$COMPAT" ] || die "bad --compatibility '$COMPAT'" ;; esac
+CREATE="zpool create -o ashift=12 -o autoexpand=on -o autotrim=off -o autoreplace=off -o failmode=wait \
+${COMPAT:+-o compatibility=$COMPAT }-o cachefile=$NAS_CACHE \
+-O compression=lz4 -O atime=off -O xattr=sa -O dnodesize=auto -O acltype=posixacl \
+-O normalization=formD -O utf8only=on -O casesensitivity=sensitive \
+-O canmount=off -O mountpoint=/$POOL $POOL $LAYOUT$vdevs"
+echo "plan:"
+[ $CLEAR_MD = 1 ] && echo "  wipefs -a -t linux_raid_member <each partition $PART with an md signature>"
+[ $CLEAR_ZFS = 1 ] && echo "  zpool labelclear -f <each partition $PART with a ZFS label>"
+echo "  $CREATE"
+[ $DATASETS = 1 ] && echo "  ts-zfs-layout apply $POOL   (datasets from /etc/ts932px/datasets.conf)"
+echo "  record $POOL in $NAS_EXPECTED (boot import expects it); cachefile and hostid on ts-state"
+[ $bad = 0 ] || { echo "REFUSED: nothing was written."; exit 2; }
+[ -n "$CONFIRM" ] || { echo "dry run: all checks passed; nothing was written. Re-run with --confirm $POOL."; exit 0; }
+
+# Fingerprint what must not change: the GPT of every disk and the first/last 4 MiB of every other
+# partition (md 1.0 superblocks sit at the end, 1.2 at 4 KiB).
+fingerprint() {
+  while read -r s dev sig d; do
+    sgdisk --backup="$W/gpt.$s" "/dev/$s" >/dev/null 2>&1; [ -s "$W/gpt.$s" ] || { echo "no GPT backup for $s"; return 1; }
+    sha256sum "$W/gpt.$s" | cut -d' ' -f1
+    for p in /sys/block/$s/$s[0-9]*; do
+      p=${p##*/}; [ "$p" = "$s$PART" ] && continue
+      n=$(cat /sys/block/$s/$p/size); m=$(( n / 2048 ))   # MiB
+      { dd if=/dev/$p bs=1M count=4 2>/dev/null; dd if=/dev/$p bs=1M skip=$(( m > 4 ? m - 4 : 0 )) 2>/dev/null; } |
+        sha256sum | sed "s|-|$p|"
+    done
+  done < "$W/disks"
+}
+fingerprint > "$W/before" || die "could not fingerprint the protected partitions"
+TS_WHO=ts-zpool-create
+nas_log "creating pool $POOL ($LAYOUT):$vdevs"
+nas_hostid > /dev/null || die "no stable hostid (ts-state)"
+mkdir -p "$NAS_STATE"
+while read -r s dev sig d; do
+  case $sig in
+    linux_raid_member) nas_log "wipefs md signature on $dev ($d)"; wipefs -a -t linux_raid_member "$dev" || die "wipefs $dev failed" ;;
+    zfs_member) nas_log "labelclear $dev ($d)"; zpool labelclear -f "$dev" || die "labelclear $dev failed" ;;
+  esac
+done < "$W/disks"
+# No -f: zpool's own in-use checks stay on.
+$CREATE || die "zpool create failed"
+zpool status -P "$POOL" | sed 's/^/  /'
+h=$(zpool get -H -o value health "$POOL")
+[ "$h" = ONLINE ] || die "pool $POOL is $h after create"
+for v in $vdevs; do zpool status -P "$POOL" | grep -q " $v " || die "vdev $v not in the pool as named"; done
+grep -qx "$POOL" "$NAS_EXPECTED" 2>/dev/null || echo "$POOL" >> "$NAS_EXPECTED"
+fingerprint > "$W/after"
+if cmp -s "$W/before" "$W/after"; then
+  nas_log "pool $POOL ONLINE; GPTs and QTS partitions unchanged ($(wc -l < "$W/after") fingerprints)"
+else
+  nas_log "WARNING: protected partitions changed during pool creation"; diff "$W/before" "$W/after"; exit 1
+fi
+[ $DATASETS = 1 ] && { ts-zfs-layout apply "$POOL" || exit 1; }
+echo "done: pool $POOL"

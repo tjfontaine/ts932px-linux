@@ -1,0 +1,230 @@
+=== start 2026-12-09T11:15:37Z kernel 7.3.8-qnap-ts932px+ phase core cpu: Features	: fp asimd aes pmull sha1 sha2 crc32 cpuid
+=== module noneon loaded
+=== kstats (no kfpu: as the box runs today)
+== fletcher_4_bench
+implementation   native         byteswap       
+scalar           2059795547     2737424683     
+superscalar      2144958842     3029165703     
+superscalar4     2186957210     3111538415     
+fastest          superscalar4   superscalar4   
+== vdev_raidz_bench
+implementation   gen_p           gen_pq          gen_pqr         rec_p           rec_q           rec_r           rec_pq          rec_pr          rec_qr          rec_pqr         
+original         143754942       77416891        34394675        168117583       67711097        5445090         24600216        3055208         2869345         2175101         
+scalar           106479357       52705397        69711436        286742365       101465628       101925282       54418442        72447810        43024938        23111237        
+fastest          original        original        scalar          scalar          scalar          scalar          scalar          scalar          scalar          scalar          
+== chksum_bench
+implementation               1k      4k     16k     64k    256k      1m      4m     16m
+edonr-generic               341     798     830     920     916     728     732     728
+skein-generic               355     499     530     569     568     531     520     491
+sha256-generic              120     148     119     151     149     136     130     129
+sha256-armv7                103      83     126     147     142     135     135     129
+sha512-generic              178     235     269     263     275     273     258     254
+sha512-armv7                174     171     246     252     222     236     241     237
+blake3-generic               72      91      80      95      94      95      95      91
+== zfs_vdev_raidz_impl: cycle [fastest] original scalar 
+== zfs_fletcher_4_impl: [fastest] scalar superscalar superscalar4 
+== zfs_blake3_impl: cycle [fastest] generic 
+== zfs_sha256_impl: cycle [fastest] generic armv7 
+== zfs_sha512_impl: cycle [fastest] generic armv7 
+write A (no-NEON build): 31s
+verify A: OK
+ state: ONLINE
+  scan: scrub repaired 0B in 00:00:01 with 0 errors on Wed Dec  9 11:16:37 2026
+	NAME        STATE     READ WRITE CKSUM
+	tank        ONLINE       0     0     0
+	  raidz2-0  ONLINE       0     0     0
+	    sdb1    ONLINE       0     0     0
+	    sdc1    ONLINE       0     0     0
+	    sdd1    ONLINE       0     0     0
+	    sde1    ONLINE       0     0     0
+	    sdf1    ONLINE       0     0     0
+	    sdg1    ONLINE       0     0     0
+errors: No known data errors
+=== module neon loaded
+=== kstats (kfpu enabled by 0034)
+== fletcher_4_bench
+implementation   native         byteswap       
+scalar           1806469396     686819780      
+superscalar      1295133073     788407749      
+superscalar4     1713057172     1990478287     
+aarch64_neon     1990448060     1858900447     
+fastest          aarch64_neon   superscalar4   
+== vdev_raidz_bench
+implementation   gen_p           gen_pq          gen_pqr         rec_p           rec_q           rec_r           rec_pq          rec_pr          rec_qr          rec_pqr         
+original         115772113       86123516        21407467        170871712       55756414        5334340         23613649        3615342         3224360         2368354         
+scalar           238225060       51869177        66425301        289151591       103747025       104113976       52043164        74122867        31537798        30529867        
+aarch64_neon     259107672       142351722       94657490        310005941       42205657        87237287        47878881        51062577        29999084        21709253        
+aarch64_neonx2   215099219       43167590        91952990        204536965       81504976        77114676        45422940        48748905        19462666        16559651        
+fastest          aarch64_neon    aarch64_neon    aarch64_neon    aarch64_neon    scalar          scalar          scalar          scalar          scalar          scalar          
+== chksum_bench
+implementation               1k      4k     16k     64k    256k      1m      4m     16m
+edonr-generic               233     821     939     885     811     887     886     741
+skein-generic               146     325     514     450     504     546     457     469
+sha256-generic              104     126     146     132     157     144     145     128
+sha256-armv7                 83      77     122     120     111     124     120     123
+sha256-neon                  99     147     152     159     152     139     142     141
+sha256-armv8-ce              98     130     110     118     124     133     133     125
+sha512-generic              182     179     279     227     226     262     259     247
+sha512-armv7                182     240     179     237     265     193     234     234
+blake3-generic               62      94     100      91      91      82      80      87
+blake3-sse2                  44     280     359     374     337     361     320     320
+blake3-sse41                 39     112     122     112     111     103     115     112
+== zfs_vdev_raidz_impl: cycle [fastest] original scalar aarch64_neon aarch64_neonx2 
+== zfs_fletcher_4_impl: [fastest] scalar superscalar superscalar4 aarch64_neon 
+== zfs_blake3_impl: cycle [fastest] generic sse2 sse41 
+== zfs_sha256_impl: cycle [fastest] generic armv7 neon armv8-ce 
+== zfs_sha512_impl: cycle [fastest] generic armv7 
+cannot open 'tank': no such pool
+verify A: OK
+ state: ONLINE
+  scan: scrub repaired 0B in 00:00:01 with 0 errors on Wed Dec  9 11:17:10 2026
+	NAME        STATE     READ WRITE CKSUM
+	tank        ONLINE       0     0     0
+	  raidz2-0  ONLINE       0     0     0
+	    sdb1    ONLINE       0     0     0
+	    sdc1    ONLINE       0     0     0
+	    sdd1    ONLINE       0     0     0
+	    sde1    ONLINE       0     0     0
+	    sdf1    ONLINE       0     0     0
+	    sdg1    ONLINE       0     0     0
+errors: No known data errors
+write B (NEON build): 31s
+verify A: OK
+verify B: OK
+ state: ONLINE
+  scan: scrub repaired 0B in 00:00:01 with 0 errors on Wed Dec  9 11:18:09 2026
+	NAME        STATE     READ WRITE CKSUM
+	tank        ONLINE       0     0     0
+	  raidz2-0  ONLINE       0     0     0
+	    sdb1    ONLINE       0     0     0
+	    sdc1    ONLINE       0     0     0
+	    sdd1    ONLINE       0     0     0
+	    sde1    ONLINE       0     0     0
+	    sdf1    ONLINE       0     0     0
+	    sdg1    ONLINE       0     0     0
+errors: No known data errors
+=== corrupt 2 of 6 disks (sdb1, sdc1): 64 MiB of random bytes at 8 MiB, same and different offsets
+67108864 bytes (67 MB, 64 MiB) copied, 10.8286 s, 6.2 MB/s
+67108864 bytes (67 MB, 64 MiB) copied, 10.588 s, 6.3 MB/s
+33554432 bytes (34 MB, 32 MiB) copied, 5.45193 s, 6.2 MB/s
+-- reads before scrub (rec_pq path):
+verify A B under damage: OK
+	    sdb1    ONLINE       0     0     6
+	    sdc1    ONLINE       0     0     6
+	    sdd1    ONLINE       0     0     0
+	    sde1    ONLINE       0     0     0
+	    sdf1    ONLINE       0     0     0
+	    sdg1    ONLINE       0     0     0
+errors: No known data errors
+-- scrub (NEON):
+ state: ONLINE
+  scan: scrub repaired 40.9M in 00:00:01 with 0 errors on Wed Dec  9 11:19:04 2026
+	NAME        STATE     READ WRITE CKSUM
+	tank        ONLINE       0     0     0
+	  raidz2-0  ONLINE       0     0     0
+	    sdb1    ONLINE       0     0   667
+	    sdc1    ONLINE       0     0   667
+	    sdd1    ONLINE       0     0     0
+	    sde1    ONLINE       0     0     0
+	    sdf1    ONLINE       0     0     0
+	    sdg1    ONLINE       0     0     0
+errors: No known data errors
+-- second scrub:
+ state: ONLINE
+  scan: scrub repaired 0B in 00:00:01 with 0 errors on Wed Dec  9 11:19:05 2026
+	NAME        STATE     READ WRITE CKSUM
+	tank        ONLINE       0     0     0
+	  raidz2-0  ONLINE       0     0     0
+	    sdb1    ONLINE       0     0     0
+	    sdc1    ONLINE       0     0     0
+	    sdd1    ONLINE       0     0     0
+	    sde1    ONLINE       0     0     0
+	    sdf1    ONLINE       0     0     0
+	    sdg1    ONLINE       0     0     0
+errors: No known data errors
+verify A: OK
+verify B: OK
+=== reverse cross-check: no-NEON build reads data written and repaired by the NEON build
+=== module noneon loaded
+cannot open 'tank': no such pool
+verify A: OK
+verify B: OK
+ state: ONLINE
+  scan: scrub repaired 0B in 00:00:01 with 0 errors on Wed Dec  9 11:20:02 2026
+	NAME        STATE     READ WRITE CKSUM
+	tank        ONLINE       0     0     0
+	  raidz2-0  ONLINE       0     0     0
+	    sdb1    ONLINE       0     0     0
+	    sdc1    ONLINE       0     0     0
+	    sdd1    ONLINE       0     0     0
+	    sde1    ONLINE       0     0     0
+	    sdf1    ONLINE       0     0     0
+	    sdg1    ONLINE       0     0     0
+errors: No known data errors
+=== degraded: sdb1 and sdc1 zeroed whole (two-disk reconstruction with NEON)
+=== module neon loaded
+cannot open 'tank': no such pool
+209715200 bytes (210 MB, 200 MiB) copied, 2.17052 s, 96.6 MB/s
+209715200 bytes (210 MB, 200 MiB) copied, 2.1565 s, 97.2 MB/s
+ state: ONLINE
+	    sdb1    ONLINE       0     0     0
+	    sdc1    ONLINE       0     0     0
+	    sdd1    ONLINE       0     0     0
+	    sde1    ONLINE       0     0     0
+	    sdf1    ONLINE       0     0     0
+	    sdg1    ONLINE       0     0     0
+verify A B with 2 disks wiped: OK
+ state: ONLINE
+  scan: scrub repaired 39.3M in 00:00:02 with 0 errors on Wed Dec  9 11:20:41 2026
+	NAME        STATE     READ WRITE CKSUM
+	tank        ONLINE       0     0     0
+	  raidz2-0  ONLINE       0     0     0
+	    sdb1    ONLINE       0     0   656
+	    sdc1    ONLINE       0     0   714
+	    sdd1    ONLINE       0     0     0
+	    sde1    ONLINE       0     0     0
+	    sdf1    ONLINE       0     0     0
+	    sdg1    ONLINE       0     0     0
+errors: No known data errors
+ state: ONLINE
+  scan: scrub repaired 0B in 00:00:01 with 0 errors on Wed Dec  9 11:20:42 2026
+	NAME        STATE     READ WRITE CKSUM
+	tank        ONLINE       0     0     0
+	  raidz2-0  ONLINE       0     0     0
+	    sdb1    ONLINE       0     0     0
+	    sdc1    ONLINE       0     0     0
+	    sdd1    ONLINE       0     0     0
+	    sde1    ONLINE       0     0     0
+	    sdf1    ONLINE       0     0     0
+	    sdg1    ONLINE       0     0     0
+errors: No known data errors
+verify A: OK
+verify B: OK
+=== raidz_test (userspace; checks every impl against the reference)
+raidz_test rc=0 2s
+	Testing [avx2] implementation...[SKIP]
+----------------
+	Testing [avx512f] implementation...[SKIP]
+----------------
+	Testing [avx512bw] implementation...[SKIP]
+----------------
+	Testing [aarch64_neon] implementation...[SUPPORTED]
+		Testing method [rec_p] ...[PASS]
+		Testing method [rec_q] ...[PASS]
+		Testing method [rec_r] ...[PASS]
+		Testing method [rec_pq] ...[PASS]
+		Testing method [rec_pr] ...[PASS]
+		Testing method [rec_qr] ...[PASS]
+		Testing method [rec_pqr] ...[PASS]
+----------------
+	Testing [aarch64_neonx2] implementation...[SUPPORTED]
+		Testing method [rec_p] ...[PASS]
+		Testing method [rec_q] ...[PASS]
+		Testing method [rec_r] ...[PASS]
+		Testing method [rec_pq] ...[PASS]
+		Testing method [rec_pr] ...[PASS]
+		Testing method [rec_qr] ...[PASS]
+		Testing method [rec_pqr] ...[PASS]
+----------------
+	Testing [powerpc_altivec] implementation...[SKIP]
+=== end 2026-12-09T11:21:11Z

@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# ts-reboot-soak <count> <interval_s> <logfile>: native-boot soak for the TS-932PX, run on the build host.
+# Each round: wait until the slot is healthy and ts-boot:/boot-ok carries this boot's ts.jump nonce
+# (so stage-1's jump counter is reset), record the boot (stage-1 breadcrumb from pstore, MACs equal
+# to the board file, pool health and key status, Docker), sleep <interval_s>, then `reboot` (ts-init's
+# reboot -f) and wait for the next boot. Stops at the first round that does not come back healthy
+# within 20 min, and never reboots a box whose boot-ok is not current. Reads only, apart from the
+# reboots. Used 2026-12-12 for the overnight run on stage-1 v2 (logbook).
+set -u
+N=${1:?count}; IV=${2:?interval_s}; LOGF=${3:?logfile}
+SSH=(ssh -o BatchMode=yes -o ConnectTimeout=8 ts932px-nas)
+log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$LOGF"; }
+
+probe() {  # prints one status line, rc 0 if healthy and boot-ok is current
+  timeout 60 "${SSH[@]}" 'set -u
+    j=$(tr " " "\n" < /proc/cmdline | sed -n "s/^ts.jump=//p")
+    D=; for p in /sys/class/block/*; do grep -q PARTNAME=ts-boot $p/uevent 2>/dev/null && D=/dev/${p##*/}; done
+    mkdir -p /run/tsb; ok=no
+    if [ -n "$D" ] && mount -o ro $D /run/tsb 2>/dev/null; then
+      grep -q "^jump=$j\$" /run/tsb/boot-ok 2>/dev/null && [ -n "$j" ] && ok=yes; umount /run/tsb; fi
+    crumb=$(grep -a -o "stage1-shim [^ ]* el=[0-9a-f]* " /sys/fs/pstore/console-ramoops-0 2>/dev/null | head -1)
+    macs=ok; while read -r pci mac r; do case $pci in ""|"#"*) continue;; esac
+      for d in /sys/class/net/*; do [ "$(basename "$(readlink -f $d/device 2>/dev/null)")" = "$pci" ] &&
+        { [ "$(cat $d/address)" = "$mac" ] || macs=DIFF; }; done; done < /var/lib/ts932px/macs
+    pool=$(zpool list -H -o health tank 2>/dev/null)
+    locked=$(zfs get -H -o value keystatus -r tank 2>/dev/null | grep -c unavailable)
+    dk=$(docker info --format "{{.ServerVersion}}" 2>/dev/null || echo down)
+    echo "up=$(cut -d. -f1 /proc/uptime) jump=$j bootok=$ok crumb=\"$crumb\" macs=$macs pool=$pool locked=$locked docker=$dk"
+    [ $ok = yes ] && [ $macs = ok ] && [ "$pool" = ONLINE ] && [ $locked = 0 ] && [ $dk != down ]'
+}
+
+waithealthy() {  # up to 20 min
+  local t=0 line
+  while [ $t -lt 1200 ]; do
+    if line=$(probe 2>/dev/null); then log "healthy: $line"; return 0; fi
+    sleep 30; t=$((t + 30))
+  done
+  log "NOT healthy after 20 min: ${line:-no answer}"; return 1
+}
+
+log "soak start: $N rounds, ${IV}s apart"
+waithealthy || exit 1
+for i in $(seq 1 "$N"); do
+  sleep "$IV"
+  waithealthy || exit 1   # boot-ok must still be current before a reboot
+  log "round $i: reboot"
+  timeout 20 "${SSH[@]}" 'sync; reboot' >/dev/null 2>&1
+  sleep 90
+  waithealthy || exit 1
+done
+log "soak done: $N native boots, all healthy"

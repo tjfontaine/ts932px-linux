@@ -1,0 +1,18 @@
+#!/bin/sh
+# zfs-accel: dry run of d7-crypto-bench.sh in qemu (small sizes, file-backed "tank").
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+B=/bin/busybox
+$B mount -t proc proc /proc; $B mount -t sysfs sys /sys; $B mount -t devtmpfs dev /dev
+mkdir -p /dev/shm; $B mount -t tmpfs tmpfs /dev/shm; $B mount -t tmpfs tmpfs /run
+L=/zts/d7.log; : > $L
+{
+for m in stock kcapi; do
+  rmmod zfs 2>/dev/null; rmmod spl 2>/dev/null
+  cp /zts/zfs-$m/*.ko /usr/lib/modules/$(uname -r)/extra/; depmod -a; modprobe zfs
+  rm -f /var/tmp/d7v*; truncate -s 2G /var/tmp/d7v1 /var/tmp/d7v2 /var/tmp/d7v3 /var/tmp/d7v4
+  zpool create -f tank raidz2 /var/tmp/d7v1 /var/tmp/d7v2 /var/tmp/d7v3 /var/tmp/d7v4
+  sh /zts/d7-crypto-bench.sh --pool tank --size-gb 1 --ram-mb 256 --no-export; echo "d7 rc=$?"
+  zfs list -r tank; zpool destroy tank
+done
+} > $L 2>&1
+sync; echo o > /proc/sysrq-trigger

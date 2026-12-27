@@ -1,0 +1,298 @@
+# Prometheus alert rules for the NAS (TS-932PX own Linux, ZFS). To install as
+# /etc/prometheus/rules/nas.yml by services/house-agent/install.sh (hook 5). Same conventions as
+# services/house-agent/monitoring/rules/prometheus.yml: severity critical|warning|info; annotations
+# summary and query (the PromQL an event run starts from). Metrics: node_exporter on the NAS plus
+# the textfiles of ts-nas-metrics (zfs.prom, smart.prom) and ts-zfs-snap (snap.prom).
+# Severity follows "protect, in order": data the house can't replace first. While the scrape job
+# carries stage="test" (milestones 2-3), alertmanager-route-nas.yml keeps all of these quiet.
+# Installed from this file by install.sh (since 2026-12-09), only if promtool check and nas-rules.test.yml pass.
+groups:
+  - name: nas-pool
+    rules:
+      - alert: NasPoolNotImported
+        expr: ts932px_zpool_expected == 1 unless on(pool) ts932px_zpool_imported == 1
+        for: 10m
+        labels: {severity: critical}
+        annotations:
+          summary: "The NAS pool {{ $labels.pool }} should be imported but is not (boot import failed or the pool was exported)"
+          query: 'ts932px_zpool_import_ok{pool="{{ $labels.pool }}"}'
+      - alert: NasPoolDegraded
+        expr: ts932px_zpool_health{state="DEGRADED"} == 1
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "NAS pool {{ $labels.pool }} is DEGRADED: a disk is missing or failed; raidz2 has one failure of margin left"
+          query: 'ts932px_zpool_vdev_online{pool="{{ $labels.pool }}"} == 0'
+      - alert: NasPoolFaulted
+        expr: ts932px_zpool_health{state=~"FAULTED|UNAVAIL|SUSPENDED"} == 1
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "NAS pool {{ $labels.pool }} is {{ $labels.state }}: data is not available"
+          query: 'ts932px_zpool_health{pool="{{ $labels.pool }}"} == 1'
+      - alert: NasPoolDataErrors
+        expr: ts932px_zpool_data_errors > 0
+        for: 0m
+        labels: {severity: critical}
+        annotations:
+          summary: "NAS pool {{ $labels.pool }} has {{ $value }} data errors it could not repair (zpool status -v lists the files)"
+          query: 'ts932px_zpool_data_errors{pool="{{ $labels.pool }}"}'
+      - alert: NasVdevErrors
+        expr: increase(ts932px_zpool_vdev_errors_total[1h]) > 0
+        for: 0m
+        labels: {severity: warning}
+        annotations:
+          summary: "NAS disk {{ $labels.vdev }} had {{ $value }} {{ $labels.kind }} errors in the last hour (ZFS repaired what it could)"
+          query: 'ts932px_zpool_vdev_errors_total{vdev="{{ $labels.vdev }}"}'
+      - alert: NasScrubFoundErrors
+        expr: ts932px_zpool_scrub_last_errors > 0
+        for: 0m
+        labels: {severity: warning}
+        annotations:
+          summary: "The last scrub of NAS pool {{ $labels.pool }} found {{ $value }} errors"
+          query: 'ts932px_zpool_scrub_last_errors{pool="{{ $labels.pool }}"}'
+      - alert: NasScrubOverdue
+        expr: time() - ts932px_zpool_scrub_last_end_timestamp_seconds > 35 * 86400 and on(pool) ts932px_zpool_scan_active == 0
+        for: 1h
+        labels: {severity: warning}
+        annotations:
+          summary: "NAS pool {{ $labels.pool }} has not finished a scrub for over 35 days (ts-zfs-scrub runs them every 28)"
+          query: 'ts932px_zpool_scrub_last_end_timestamp_seconds{pool="{{ $labels.pool }}"}'
+      - alert: NasPoolFillingUp
+        expr: ts932px_zpool_capacity_ratio > 0.80
+        for: 30m
+        labels: {severity: warning}
+        annotations:
+          summary: "NAS pool {{ $labels.pool }} is {{ $value | humanizePercentage }} full (ZFS slows down past 80-90%)"
+          query: 'ts932px_zpool_capacity_ratio{pool="{{ $labels.pool }}"}'
+      - alert: NasPoolAlmostFull
+        expr: ts932px_zpool_capacity_ratio > 0.90
+        for: 10m
+        labels: {severity: critical}
+        annotations:
+          summary: "NAS pool {{ $labels.pool }} is {{ $value | humanizePercentage }} full; <pool>/reserve holds 300G that can be released"
+          query: 'ts932px_zpool_capacity_ratio{pool="{{ $labels.pool }}"}'
+      - alert: NasDatasetQuotaNearlyFull
+        expr: ts932px_zfs_used_bytes / on(dataset) ts932px_zfs_quota_bytes > 0.90
+        for: 30m
+        labels: {severity: warning}
+        annotations:
+          summary: "NAS dataset {{ $labels.dataset }} has used {{ $value | humanizePercentage }} of its quota"
+          query: 'ts932px_zfs_used_bytes{dataset="{{ $labels.dataset }}"}'
+      - alert: NasDatasetKeyNotLoaded
+        expr: ts932px_zfs_key_loaded == 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "NAS dataset {{ $labels.dataset }} is locked: its encryption key is not loaded (ts-state key file missing?)"
+          query: 'ts932px_zfs_key_loaded{dataset="{{ $labels.dataset }}"}'
+      - alert: NasDatasetNotMounted
+        expr: ts932px_zfs_mounted == 0 unless on(dataset) ts932px_zfs_key_loaded == 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "NAS dataset {{ $labels.dataset }} is not mounted"
+          query: 'ts932px_zfs_mounted{dataset="{{ $labels.dataset }}"}'
+      - alert: NasKeyEscrowPending
+        expr: ts932px_zfs_key_escrow_pending > 0
+        for: 1h
+        labels: {severity: warning}
+        annotations:
+          summary: "NAS key {{ $labels.key }} is only on the box: store it in 1Password, then remove its .ESCROW-PENDING marker (losing ts-state would lose the data)"
+          query: 'ts932px_zfs_key_escrow_pending'
+
+  - name: nas-snapshots
+    rules:
+      - alert: NasSnapshotsStale
+        expr: (time() - ts932px_snapshot_newest_timestamp_seconds{class="hourly"} > 3 * 3600) or (time() - ts932px_snapshot_newest_timestamp_seconds{class="daily"} > 36 * 3600)
+        for: 30m
+        labels: {severity: warning}
+        annotations:
+          summary: "No new {{ $labels.class }} snapshot of NAS dataset {{ $labels.dataset }} on schedule"
+          query: 'ts932px_snapshot_newest_timestamp_seconds{dataset="{{ $labels.dataset }}"}'
+      - alert: NasSnapshotJobErrors
+        expr: ts932px_snapshot_run_errors > 0
+        for: 2h
+        labels: {severity: warning}
+        annotations:
+          summary: "The NAS snapshot job (ts-zfs-snap) had {{ $value }} errors in its last run (/var/log/ts-nas.log)"
+          query: 'ts932px_snapshot_run_errors'
+      - alert: NasSnapshotJobNotRunning
+        expr: time() - ts932px_snapshot_run_timestamp_seconds > 3 * 3600
+        for: 30m
+        labels: {severity: warning}
+        annotations:
+          summary: "The NAS snapshot job (ts-zfs-snap, hourly from crond) has not run for 3 h"
+          query: 'ts932px_snapshot_run_timestamp_seconds'
+
+  # Replication (ts-zfs-repl, every 15 min; repl.prom): the db pool is one SSD with no redundancy,
+  # so its databases are copied to tank. Ages come from the tank side and outlive the source pool.
+  - name: nas-replication
+    rules:
+      - alert: NasReplicationStale
+        expr: time() - ts932px_repl_newest_timestamp_seconds > 3600
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "NAS replica {{ $labels.target }} of {{ $labels.source }} is over an hour old (runs every 15 min; is the db pool or ts-zfs-repl failing?)"
+          query: 'time() - ts932px_repl_newest_timestamp_seconds{target="{{ $labels.target }}"}'
+      - alert: NasReplicationErrors
+        expr: ts932px_repl_run_errors > 0
+        for: 1h
+        labels: {severity: warning}
+        annotations:
+          summary: "The NAS replication job (ts-zfs-repl) has had {{ $value }} errors per run for an hour (/var/log/ts-nas.log)"
+          query: 'ts932px_repl_last_run_ok == 0'
+      - alert: NasReplicationNotRunning
+        expr: time() - ts932px_repl_run_timestamp_seconds > 3600
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "The NAS replication job (ts-zfs-repl, every 15 min from crond) has not run for an hour"
+          query: 'ts932px_repl_run_timestamp_seconds'
+
+  - name: nas-disks
+    rules:
+      - alert: NasDiskSmartFailed
+        expr: ts932px_smart_passed == 0
+        for: 0m
+        labels: {severity: critical}
+        annotations:
+          summary: "NAS disk {{ $labels.disk }} ({{ $labels.dev }}) reports SMART health FAILED: plan its replacement now"
+          query: 'ts932px_smart_passed{disk="{{ $labels.disk }}"}'
+      - alert: NasDiskSectorsBad
+        expr: ts932px_smart_pending_sectors > 0 or ts932px_smart_offline_uncorrectable > 0 or increase(ts932px_smart_reallocated_sectors[24h]) > 0
+        for: 0m
+        labels: {severity: warning}
+        annotations:
+          summary: "NAS disk {{ $labels.disk }} ({{ $labels.dev }}) has pending, uncorrectable or newly reallocated sectors"
+          query: '{__name__=~"ts932px_smart_(pending_sectors|offline_uncorrectable|reallocated_sectors)",disk="{{ $labels.disk }}"}'
+      - alert: NasDiskCrcErrors
+        expr: increase(ts932px_smart_udma_crc_errors[1h]) > 0
+        for: 0m
+        labels: {severity: warning}
+        annotations:
+          summary: "NAS disk {{ $labels.disk }} ({{ $labels.dev }}) logged link (CRC) errors: reseat the disk or check its bay"
+          query: 'ts932px_smart_udma_crc_errors{disk="{{ $labels.disk }}"}'
+      - alert: NasDiskSelfTestFailed
+        expr: ts932px_smart_selftest_last_passed == 0
+        for: 0m
+        labels: {severity: warning}
+        annotations:
+          summary: "NAS disk {{ $labels.disk }} failed its last {{ $labels.type }} self-test"
+          query: 'ts932px_smart_selftest_last_passed{disk="{{ $labels.disk }}"}'
+      - alert: NasDiskHot
+        expr: ts932px_smart_temperature_celsius > 50
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "NAS disk {{ $labels.disk }} is at {{ $value }} C (fan policy: fand)"
+          query: 'ts932px_smart_temperature_celsius'
+      - alert: NasSsdWearHigh
+        expr: ts932px_smart_percent_lifetime_used > 80
+        for: 1h
+        labels: {severity: warning}
+        annotations:
+          summary: "NAS SSD {{ $labels.disk }} ({{ $labels.dev }}) has used {{ $value }}% of its rated write life: plan its replacement (the db pool has no redundancy)"
+          query: 'ts932px_smart_percent_lifetime_used'
+      - alert: NasDiskMissing
+        expr: ts932px_nas_disks_seen < 7
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "The NAS sees {{ $value }} disks, 7 expected (5 HDDs, 2 SSDs)"
+          query: 'ts932px_nas_disks_seen'
+
+  - name: nas-host
+    rules:
+      - alert: NasMetricsStale
+        expr: (time() - ts932px_nas_metrics_last_run_timestamp_seconds{part="zfs"} > 900) or (time() - ts932px_nas_metrics_last_run_timestamp_seconds{part="smart"} > 7200)
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "The NAS's {{ $labels.part }} metrics have stopped updating (crond or ts-nas-metrics)"
+          query: 'ts932px_nas_metrics_last_run_timestamp_seconds'
+      - alert: NasStateFilling
+        expr: node_filesystem_avail_bytes{job="nas",mountpoint="/var/lib/ts932px"} / node_filesystem_size_bytes{job="nas",mountpoint="/var/lib/ts932px"} < 0.15
+        for: 30m
+        labels: {severity: warning}
+        annotations:
+          summary: "The NAS's ts-state partition (keys, cachefile, logs, crash dumps) has under 15% free"
+          query: 'node_filesystem_avail_bytes{job="nas",mountpoint="/var/lib/ts932px"}'
+
+  # Apps (ts-apps runner on the NAS; metrics from ts-apps metrics, /run/ts-metrics/apps.prom).
+  - name: nas-apps
+    rules:
+      - alert: NasAppDown
+        expr: ts932px_app_enabled == 1 unless on(app) ts932px_app_up == 1
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "NAS app {{ $labels.app }} is enabled but not healthy (a container stopped or unhealthy, or its health URL does not answer)"
+          query: '{__name__=~"ts932px_app_(containers|containers_running|containers_unhealthy|health_url_ok)",app="{{ $labels.app }}"}'
+      - alert: NasAppNightlyFailed
+        # 0 = never succeeded: only alert once the app has existed for 36 h (about 2,160 one-minute
+        # samples), so a newly added app waits for its first scheduled run instead of firing at once.
+        expr: |
+          (
+              (time() - ts932px_app_nightly_last_success_timestamp_seconds > 129600
+                and ts932px_app_nightly_last_success_timestamp_seconds > 0)
+            or
+              (ts932px_app_nightly_last_success_timestamp_seconds == 0
+                and on(app) count_over_time(ts932px_app_enabled[36h]) >= 2100)
+          ) and on(app) ts932px_app_nightly_expected == 1
+        for: 1h
+        labels: {severity: warning}
+        annotations:
+          summary: "NAS app {{ $labels.app }}: its nightly hook (database dump or backup check) has not succeeded for over 36 h"
+          query: 'ts932px_app_nightly_last_success_timestamp_seconds{app="{{ $labels.app }}"}'
+      - alert: NasAppRegistryNotMounted
+        expr: ts932px_apps_registry_mounted == 0
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "The NAS app registry (tank/private/apps) is not mounted: no app can start"
+          query: 'ts932px_apps_registry_mounted'
+      - alert: NasOomKill
+        # The kernel OOM-killed a process on the NAS (a container hitting its cgroup memory limit, or
+        # the host). The Seafile fileserver kill of 2026-12-17 21:07 PT showed up here and in
+        # container_memory_oom_total but alerted nowhere (docs/hosts/seafile-server-hardening.md).
+        # The containerd metric has only a container id; `docker ps --no-trunc` on the NAS names it.
+        expr: increase(node_vmstat_oom_kill{job="nas"}[30m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "The kernel OOM-killed a process on the NAS in the last 30 min (check container memory.events / docker ps for which app)"
+          query: 'increase(node_vmstat_oom_kill{job="nas"}[30m]) or max_over_time(container_memory_oom_total{host="nas"}[30m]) > 0'
+      - alert: NasAppMetricsStale
+        expr: time() - ts932px_apps_metrics_timestamp_seconds > 600
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "The NAS's app metrics have stopped updating (crond or ts-apps metrics)"
+          query: 'ts932px_apps_metrics_timestamp_seconds'
+  # Seafile integrity (seafile-maint, read-only; from the build host: house-agent-seafile-fsck, nightly shallow 03:10 PT,
+  # daily one-library deep 13:05 PT; textfile /run/ts-metrics/seafile_maint.prom). TJ approved 2026-12-18.
+  - name: seafile-maint
+    rules:
+      - alert: SeafileIntegrityProblem
+        # seaf-fsck found a missing or damaged commit, fs object or block in a library's head tree
+        # (counted over every library's latest check).
+        expr: seafile_fsck_libraries_damaged > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "seaf-fsck found {{ $value }} Seafile library(ies) with missing or damaged data (log: /tank/apps/seafile/state/maint.log.jsonl on the NAS); do not run GC or --repair before looking"
+          query: 'seafile_fsck_libraries_damaged'
+      - alert: SeafileFsckStale
+        # The nightly shallow check has not succeeded for 3 days.
+        expr: time() - seafile_maint_last_success_timestamp_seconds{mode="fsck_shallow"} > 3 * 86400
+        labels: {severity: warning}
+        annotations:
+          summary: "Seafile's nightly integrity check has not completed cleanly for over 3 days"
+          query: 'seafile_maint_last_success_timestamp_seconds{mode="fsck_shallow"}'
+      - alert: SeafileDeepCheckStale
+        # The daily one-library deep check (block hashes) has not completed cleanly for 3 days.
+        expr: time() - seafile_maint_last_success_timestamp_seconds{mode="fsck"} > 3 * 86400
+        labels: {severity: warning}
+        annotations:
+          summary: "Seafile's daily deep check (block hashes) has not completed cleanly for over 3 days"
+          query: 'seafile_maint_last_success_timestamp_seconds{mode="fsck"}'

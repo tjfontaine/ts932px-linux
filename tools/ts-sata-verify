@@ -1,0 +1,111 @@
+#!/bin/sh
+# ts-sata-verify: SATA data-integrity test for the AHCI coherency work (logbook 1d). Runs ON THE BOX
+# (our image: sgdisk, fio), fed over SSH:  ssh root@<nas> 'sh -s <cmd> [args]' < ts-sata-verify
+# A long run must outlive the SSH session: copy it over and start it detached:
+#   ssh root@<nas> 'cat > /run/ts-sata-verify' < ts-sata-verify
+#   ssh root@<nas> 'setsid sh /run/ts-sata-verify run 360 hddread < /dev/null > /dev/null 2>&1 &'
+# While it runs it touches /run/keep (the box stays up; it returns to QTS 20 min after the end).
+#
+#   part                 create the test partition `ts-satatest` (GPT name) in the unallocated area
+#                        of the log SSD (after ts-state, sector 39845888 on), if it does not exist.
+#                        Checks the disk (model, size, log GUID, every existing partition exactly
+#                        as recorded) and saves a GPT backup to ts-state:/gpt/ first. Nothing else
+#                        on the disk changes; sdf, the HDDs and QTS's md partitions are never written.
+#   run <minutes> [hddread]
+#                        passes of: write every block of ts-satatest once in random order (fio,
+#                        crc32c-checksummed blocks of 4k-1M, queue depth 32, direct I/O), verifying a
+#                        backlog while writing, then read back and verify every block of the pass.
+#                        With `hddread`, also read (never write) the HDDs' raw devices in parallel to
+#                        load the other AHCI unit (00:08.0). Result lines start with RESULT.
+#   status               fio still running? last result
+# The test partition can be removed later with `sgdisk -d <n>` (TJ decides the free space's role).
+set -u
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+. /usr/lib/ts932px/ts-lib.sh 2>/dev/null
+LOGGUID=C93D9E8C-4F21-4324-86BB-FF1171047550
+START=39845888                 # first free sector after ts-state (logbook SSD layout)
+SIZE_S=$((128 * 1024 * 1024 * 2))   # 128 GiB
+W=/run/ts/state/satatest; mkdir -p $W
+die() { echo "ABORT: $*"; exit 1; }
+
+disk() {
+  for d in /sys/block/sd*; do
+    d=/dev/${d##*/}
+    sgdisk -i 3 $d 2>/dev/null | grep -q "unique GUID: $LOGGUID" && { echo $d; return; }
+  done
+}
+
+# The test partition: by GPT name in sysfs, or (after `part` in the same boot: partx adds the node
+# without PARTNAME, the in-use disk can't be re-read) partition 10 of the log SSD named ts-satatest.
+testpart() {
+  _p=$(partbyname ts-satatest); [ -n "$_p" ] && { echo $_p; return; }
+  _d=$(disk); [ -n "$_d" ] || return
+  sgdisk -i 10 $_d 2>/dev/null | grep -q "Partition name: 'ts-satatest'" && [ -b ${_d}10 ] && echo ${_d}10
+}
+
+case ${1:-} in
+part)
+  D=$(disk); [ -n "$D" ] || die "log SSD not found"
+  grep -q CT1000BX500 /sys/block/${D#/dev/}/device/model || die "$D is not the expected SSD model"
+  [ "$(cat /sys/block/${D#/dev/}/size)" = 1953525168 ] || die "$D size differs"
+  P=$(sgdisk -p $D | awk '$1 ~ /^[0-9]+$/ {print $1":"$2":"$3}' | tr '\n' ' ')
+  want='1:40:1060289 2:1060296:2120579 3:3145728:5242879 4:1936762888:1937840624 5:1937840632:1953503999 6:5242880:6291455 7:6291456:14680063 8:14680064:23068671 9:23068672:39845887'
+  for w in $want; do echo " $P " | grep -q " $w " || die "layout differs ($w missing): $P"; done
+  if [ -n "$(testpart)" ]; then echo "ts-satatest exists: $(testpart)"; exit 0; fi
+  extra=$(echo "$P" | tr ' ' '\n' | grep -vE '^(1|2|3|4|5|6|7|8|9):' | grep .)
+  [ -z "$extra" ] || die "unexpected partitions: $extra"
+  mkdir -p /run/ts/state/gpt; G=/run/ts/state/gpt/gpt-$(date -u +%Y%m%dT%H%M%SZ)-before-satatest.bin
+  sgdisk --backup=$G $D >/dev/null; [ -s $G ] || die "GPT backup failed"
+  sync
+  sgdisk -n 10:$START:$((START + SIZE_S - 1)) -t 10:8300 -c 10:ts-satatest $D || die "sgdisk failed"
+  blockdev --rereadpt $D 2>/dev/null || partx -a $D 2>/dev/null || true
+  sleep 2; mdev -s 2>/dev/null || true
+  echo "created: $(sgdisk -i 10 $D | grep -E 'name|First|Last')"; echo "GPT backup: $G"
+  sgdisk -p $D | tail -12 ;;
+run)
+  MIN=${2:-60}; P=$(testpart); [ -n "$P" ] || die "no ts-satatest partition (run: part)"
+  [ -e /proc/sys/kernel/random/boot_id ] || die "?"
+  pgrep_fio() { ps | grep -q '[f]io --name=satav'; }
+  pgrep_fio && die "a test is already running"
+  T=$(date -u +%Y%m%dT%H%M%SZ); O=$W/$T; mkdir -p $O
+  { echo "start=$T minutes=$MIN dev=$P kernel=$(uname -v)"
+    echo "cmdline=$(cat /proc/cmdline)"
+    dmesg | grep -E 'ahci.*io_coherent|ahci.*probe:' | tail -8; } > $O/info
+  # keep the box up for the run (init's 20-min auto-return counts from the last touch)
+  ( end=$(( $(cut -d. -f1 /proc/uptime) + MIN * 60 + 3600 ))
+    while [ $(cut -d. -f1 /proc/uptime) -lt $end ] && { [ $(cut -d. -f1 /proc/uptime) -lt $((end - 3600)) ] || ps | grep -q '[f]io --name=satav'; }; do
+      touch /run/keep; sleep 60; done ) &
+  if [ "${3:-}" = hddread ]; then
+    # read-only load on the other AHCI unit: every HDD on 00:08.0, 1 MiB sequential reads (O_DIRECT)
+    for b in /sys/block/sd*; do
+      readlink $b | grep -q '0000:00:08.0' || continue
+      d=/dev/${b##*/}
+      ( end=$(( $(cut -d. -f1 /proc/uptime) + MIN * 60 ))
+        while [ $(cut -d. -f1 /proc/uptime) -lt $end ]; do dd if=$d of=/dev/null bs=1M count=20000 iflag=direct 2>/dev/null; done ) &
+      echo "hddread $d (read only)" >> $O/info
+    done
+  fi
+  # Passes until the time is up: each pass writes every block of the partition once in random
+  # order (random map, mixed block sizes, a new seed per pass) with crc32c-checksummed blocks,
+  # verifies a backlog while writing, then fio reads back and verifies every block it wrote.
+  ( end=$(( $(cut -d. -f1 /proc/uptime) + MIN * 60 )); n=0; fails=0
+    while [ $(cut -d. -f1 /proc/uptime) -lt $end ]; do
+      n=$((n + 1))
+      fio --name=satav --filename=$P --direct=1 --ioengine=libaio --iodepth=32 --rw=randwrite \
+        --bssplit=4k/30:64k/30:128k/20:1m/20 --size=100% --randseed=$((n * 7919 + $$)) \
+        --verify=crc32c --verify_backlog=4096 --verify_fatal=1 --do_verify=1 \
+        --output=$O/fio-pass$n.txt > /dev/null 2>$O/fio-pass$n.err
+      rc=$?; [ $rc = 0 ] || fails=$((fails + 1))
+      echo "pass=$n rc=$rc uptime=$(cut -d. -f1 /proc/uptime) $(grep -o 'WRITE: bw=[^,]*' $O/fio-pass$n.txt | head -1) $(grep -o 'READ: bw=[^,]*' $O/fio-pass$n.txt | head -1)" >> $O/info
+      [ $rc = 0 ] || break
+    done
+    errs=$(cat $O/fio-pass*.err 2>/dev/null | grep -ciE 'verify|bad|crc|mismatch')
+    kerr=$(dmesg | grep -cE 'ata[0-9]+.*(error|failed|exception)|I/O error|ahci.*(error|fatal)')
+    echo "RESULT end=$(date -u +%Y%m%dT%H%M%SZ) passes=$n failed_passes=$fails verify_err_lines=$errs kernel_ata_errors=$kerr" >> $O/info
+    sync ) > /dev/null 2>&1 &
+  echo "started: $O (runs ${MIN} min + a full read-verify pass)" ;;
+status)
+  ps | grep '[f]io --name=satav' | head -2
+  L=$(ls -d $W/2* 2>/dev/null | tail -1); [ -n "$L" ] && { echo "== $L"; cat $L/info; tail -3 $L/fio-*.err 2>/dev/null; } ;;
+*) sed -n '2,20p' "$0"; exit 2 ;;
+esac

@@ -1,0 +1,81 @@
+From 61122244d5e872ffea3561927b3d1ab283f980f4 Mon Sep 17 00:00:00 2001
+From: Timothy J Fontaine <tjfontaine@atxconsulting.com>
+Date: Tue, 8 Dec 2026 10:01:00 -0800
+Subject: [PATCH] kexec: arm64: disable/clear/route-to-core-0 all SPIs and stop
+ each core's timers before parking (GICv3 wake requests power parked cores
+ back on)
+
+---
+ kernel/arch/arm64/park_cpus.c | 35 +++++++++++++++++++++++++++++++++++
+ 1 file changed, 35 insertions(+)
+
+diff --git a/kernel/arch/arm64/park_cpus.c b/kernel/arch/arm64/park_cpus.c
+index 930ea43..fc0f3f2 100644
+--- a/kernel/arch/arm64/park_cpus.c
++++ b/kernel/arch/arm64/park_cpus.c
+@@ -11,6 +11,7 @@
+ #include <linux/smp.h>
+ #include <linux/cpumask.h>
+ #include <linux/delay.h>
++#include <linux/io.h>
+ #include <asm/cputype.h>
+ #include "park_cpus.h"
+ 
+@@ -45,6 +46,8 @@ static void park_this_cpu(void *unused)
+ 	 * the firmware's CPU_OFF loop. ICC_IGRPEN1_EL1 = s3_0_c12_c12_7.
+ 	 */
+ 	asm volatile("msr s3_0_c12_c12_7, xzr\n\tisb" ::: "memory");
++	/* Its own timers raise PPIs that would wake it the same way: switch them off. */
++	asm volatile("msr cntv_ctl_el0, xzr\n\tmsr cntp_ctl_el0, xzr\n\tisb" ::: "memory");
+ 	parked_mpidr[smp_processor_id()] = read_cpuid_mpidr() & MPIDR_HWID_BITMASK;
+ 	smp_wmb();
+ 	psci_smc(PSCI_FN_CPU_OFF, 0, 0, 0);
+@@ -53,6 +56,37 @@ static void park_this_cpu(void *unused)
+ 		asm volatile("wfi");
+ }
+ 
++/*
++ * A GICv3 redistributor asks the power controller to wake a powered-off core when an
++ * interrupt is pending for it, and the firmware then reports that core ON: the new kernel's
++ * CPU_ON fails with ALREADY_ON and the core runs who knows what. QTS spreads SPIs (network
++ * queues) over all cores, so before parking: disable and clear every SPI and route them all
++ * to core 0. The new kernel sets up the distributor from scratch.
++ */
++#define TS932PX_GICD_BASE	0xf0200000UL
++static void kexec_quiesce_spis(void)
++{
++	void __iomem *d = ioremap(TS932PX_GICD_BASE, 0x10000);
++	unsigned int n, i;
++
++	if (!d) {
++		pr_err("GICD map failed; SPIs left as they are\n");
++		return;
++	}
++	n = 32 * ((readl_relaxed(d + 0x4) & 0x1f) + 1);	/* GICD_TYPER.ITLinesNumber */
++	if (n > 1020)
++		n = 1020;
++	for (i = 1; i < n / 32; i++) {
++		writel_relaxed(~0U, d + 0x180 + 4 * i);	/* GICD_ICENABLER */
++		writel_relaxed(~0U, d + 0x280 + 4 * i);	/* GICD_ICPENDR */
++	}
++	for (i = 32; i < n; i++)
++		writeq_relaxed(0, d + 0x6000 + 8 * i);	/* GICD_IROUTER: core 0 */
++	wmb();
++	pr_info("GIC: %u SPIs disabled, cleared and routed to core 0 before parking\n", n - 32);
++	iounmap(d);
++}
++
+ int kexec_park_secondary_cpus(void)
+ {
+ 	int cpu, self = smp_processor_id();
+@@ -61,6 +95,7 @@ int kexec_park_secondary_cpus(void)
+ 	if (num_online_cpus() == 1)
+ 		return 0;
+ 
++	kexec_quiesce_spis();
+ 	memset(parked_mpidr, 0xff, sizeof(parked_mpidr));
+ 	smp_call_function(park_this_cpu, NULL, 0);
+ 
+-- 
+2.47.3
+

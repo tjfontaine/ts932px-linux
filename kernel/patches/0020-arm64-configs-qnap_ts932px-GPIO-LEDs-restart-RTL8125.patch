@@ -1,0 +1,87 @@
+From df27e0691a3381641ce3f1a08e6f7ba11a899483 Mon Sep 17 00:00:00 2001
+From: Timothy J Fontaine <tjfontaine@atxconsulting.com>
+Date: Mon, 7 Dec 2026 22:00:19 -0800
+Subject: [PATCH 20/20] arm64: configs: qnap_ts932px: GPIO/LEDs/restart,
+ RTL8125 firmware, pstore, RTC
+
+- PL061, gpio-restart, gpio-leds (with the disk trigger available).
+- RTC_SYSTOHC off: QTS keeps the DS1337 in local time and never writes
+  it (MACH_QNAPTS disables sync_cmos_clock).
+- PSTORE_COMPRESS off so QTS can read 7.3's ramoops records; PSTORE_BLK
+  as a module (pstore accepts one backend, and ramoops registers first).
+- WATCHDOG_HANDLE_BOOT_ENABLED explicit: a running SP805 stays armed and
+  is pinged by the kernel until userspace opens /dev/watchdog.
+- RTL8125A/B PHY firmware built in (CONFIG_EXTRA_FIRMWARE; build.sh
+  supplies the directory).
+
+Signed-off-by: Timothy J Fontaine <tjfontaine@atxconsulting.com>
+---
+ arch/arm64/configs/qnap_ts932px.config | 31 +++++++++++++++++++++++++-
+ 1 file changed, 30 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/configs/qnap_ts932px.config b/arch/arm64/configs/qnap_ts932px.config
+index b79924fa8..abda841c8 100644
+--- a/arch/arm64/configs/qnap_ts932px.config
++++ b/arch/arm64/configs/qnap_ts932px.config
+@@ -224,6 +224,11 @@ CONFIG_ETHERNET=y
+ CONFIG_NET_VENDOR_REALTEK=y
+ # 2x 2.5GbE RTL8125 behind the ASMedia PCIe switch: priority NICs.
+ CONFIG_R8169=y
++# RTL8125 PHY patch firmware, built in so the NICs work from an initramfs
++# without /lib/firmware. build.sh fetches the blobs (pinned linux-firmware
++# commit, checksummed) and sets CONFIG_EXTRA_FIRMWARE_DIR.
++CONFIG_FW_LOADER=y
++CONFIG_EXTRA_FIRMWARE="rtl_nic/rtl8125a-3.fw rtl_nic/rtl8125b-2.fw"
+ CONFIG_REALTEK_PHY=y
+ CONFIG_PHYLIB=y
+ # 2x 10GbE SFP+ on the SoC (out-of-tree driver, ported).
+@@ -256,6 +261,9 @@ CONFIG_I2C_DESIGNWARE_CORE=y
+ CONFIG_I2C_DESIGNWARE_PLATFORM=y
+ CONFIG_RTC_CLASS=y
+ CONFIG_RTC_HCTOSYS=y
++# QTS keeps the DS1337 in local time and its kernel never writes it
++# (MACH_QNAPTS disables sync_cmos_clock); do not write UTC into it.
++# CONFIG_RTC_SYSTOHC is not set
+ CONFIG_RTC_DRV_DS1307=y
+ CONFIG_RTC_DRV_RX8010=y
+ 
+@@ -263,6 +271,20 @@ CONFIG_RTC_DRV_RX8010=y
+ CONFIG_WATCHDOG=y
+ CONFIG_WATCHDOG_CORE=y
+ CONFIG_ARM_SP805_WATCHDOG=y
++# A running SP805 (re-armed by the kexec loader) is kept running and pinged by
++# the kernel until /dev/watchdog is opened, up to watchdog.open_timeout.
++CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED=y
++
++## --- GPIO: PL061 blocks, PCIe reset on restart, bay LEDs ---
++CONFIG_GPIOLIB=y
++CONFIG_GPIO_PL061=y
++CONFIG_POWER_RESET=y
++CONFIG_POWER_RESET_GPIO_RESTART=y
++CONFIG_NEW_LEDS=y
++CONFIG_LEDS_CLASS=y
++CONFIG_LEDS_GPIO=y
++CONFIG_LEDS_TRIGGERS=y
++CONFIG_LEDS_TRIGGER_DISK=y
+ CONFIG_ARM_AMBA=y
+ 
+ ## --- Thermal / hwmon ---
+@@ -306,7 +328,14 @@ CONFIG_PSTORE=y
+ CONFIG_PSTORE_CONSOLE=y
+ CONFIG_PSTORE_PMSG=y
+ CONFIG_PSTORE_RAM=y
+-CONFIG_PSTORE_COMPRESS=y
++# Uncompressed, so QTS's 4.2 ramoops can read 7.3's records from the shared
++# region at 0xb000000 after a watchdog warm reset.
++# CONFIG_PSTORE_COMPRESS is not set
++# pstore/blk as a module only: pstore takes one backend (ramoops wins, it
++# registers first), and best-effort mode cannot write panic records.
++CONFIG_PSTORE_BLK=m
++CONFIG_PSTORE_BLK_KMSG_SIZE=64
++CONFIG_PSTORE_BLK_CONSOLE_SIZE=256
+ 
+ ## --- Filesystems ---
+ CONFIG_EXT4_FS=y
+-- 
+2.47.3
+

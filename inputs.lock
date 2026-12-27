@@ -1,0 +1,181 @@
+# inputs.lock: every pinned input of the TS-932PX builds (system image, slot kernel, ZFS,
+# initramfs), in one place. The build scripts read it through tools/ts-inputs; no URL or hash of
+# a downloaded input stays hard-coded in a script. Hand-maintained: a bump changes the entry here
+# (and, for Debian, image/debian.lock is regenerated with `ts-inputs debian-lock --update`).
+#
+# Every file is fetched once into the durable input cache (default /var/cache/ts932px-build,
+# env TS_INPUT_CACHE), stored by SHA-256, and checked on every use. A rebuild needs no network
+# once the cache holds everything (`ts-inputs fetch`). No secrets and nothing private here: the
+# SSH key is a declared input outside git (KEYS=), recorded by hash in each build's RELEASE.
+#
+# url prefixes: "debian:" = the Debian snapshot below (snapshot.debian.org), "docker:" = Docker's
+# Debian repository, "local:" = a file built on the build host that has no download (seeded into the cache
+# once; see its note).
+format = 1
+
+[sources]
+debian = "https://snapshot.debian.org/archive/debian/20261211T083426Z"
+debian-security = "https://snapshot.debian.org/archive/debian-security/20261224T120000Z"
+docker = "https://download.docker.com/linux/debian"
+
+# Debian userspace for the image (mmdebstrap --variant=extract). One snapshot.debian.org
+# timestamp for trixie and for the few sid files pinned below. 20261211T083426Z is the first
+# snapshot after m9's build (2026-12-11 05:31Z); trixie main in it is byte-identical to what
+# deb.debian.org served m9 (Packages.xz unchanged since the 2026-11-21 point release).
+# The resolved package set (versions + SHA-256) is image/debian.lock, generated from this.
+[debian]
+snapshot = "20261211T083426Z"
+suite = "trixie"
+components = ["main"]
+arch = "arm64"
+
+[debian.security]
+snapshot = "20261224T120000Z"
+suite = "trixie-security"
+
+# Linux stable, shallow at the tag; the commit is checked after every clone.
+[kernel]
+tag = "v7.3.8"
+commit = "5c986616994475d0e5f56f22dfddd2fadcd2c07b"
+repo = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git"
+
+# Toolchain on the build host (Debian trixie) that the reproducibility contract assumes. A different
+# version is not an error by itself, but ts-repro-check and the build's RELEASE record it, and a
+# change here is treated like a package bump.
+[toolchain]
+gcc-aarch64-linux-gnu = "4:14.2.0-1"
+gcc-14-aarch64-linux-gnu = "14.2.0-19cross1"
+binutils-aarch64-linux-gnu = "2.44-3"
+erofs-utils = "1.8.6-1"
+mmdebstrap = "1.5.7-1+deb13u1"
+dpkg = "1.22.22"
+apt = "3.0.4"
+cpio = "2.15+dfsg-2"
+gzip = "1.13-1+deb13u1"
+xz-utils = "5.8.1-1+deb13u2"
+kmod = "34.2-2"
+u-boot-tools = "2025.01-3+deb13u1"
+qemu-user = "1:10.0.13+ds-0+deb13u1"
+dwarves = "1.30-1"
+autoconf = "2.72-3.1"
+automake = "1:1.17-4"
+libtool = "2.5.4-4"
+
+# ---- pinned files -------------------------------------------------------------------------
+
+# RTL8125 PHY patch firmware built into the kernel (CONFIG_EXTRA_FIRMWARE), linux-firmware a77c4f6.
+[files.fw-rtl8125a-3]
+group = "firmware"
+dest = "rtl_nic/rtl8125a-3.fw"
+url = "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/rtl_nic/rtl8125a-3.fw?id=a77c4f614c21734cc2463ba4a17403858c0fa001"
+sha256 = "3f6c328af0ceff5969c729edf0f535e8bb2a9b9e05d15b6be3199a3e6d421b99"
+
+[files.fw-rtl8125b-2]
+group = "firmware"
+dest = "rtl_nic/rtl8125b-2.fw"
+url = "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/rtl_nic/rtl8125b-2.fw?id=a77c4f614c21734cc2463ba4a17403858c0fa001"
+sha256 = "529bf1c25c97ff52b401090d00ff89cc22351012336e5a0c9662728a3ee909ef"
+
+# OpenZFS 2.4.5 from sid (Linux 7.3 needs >= 2.4.5): userspace debs extracted into the image, and
+# zfs-dkms for the module source (built against our kernel by image/build-zfs.sh).
+[files.libnvpair3linux]
+group = "zfs-userspace"
+url = "debian:pool/contrib/z/zfs-linux/libnvpair3linux_2.4.5-1_arm64.deb"
+sha256 = "1b63cce3a992c2d12ab27033f5c0720530976069bf3fc4be5bfb3d5db7091dfe"
+
+[files.libuutil3linux]
+group = "zfs-userspace"
+url = "debian:pool/contrib/z/zfs-linux/libuutil3linux_2.4.5-1_arm64.deb"
+sha256 = "8ec5e1c4a49025fa6b89b997cbdac4e546100aabbf6b1fdd66757fd1e5ae8c50"
+
+[files.libzfs7linux]
+group = "zfs-userspace"
+url = "debian:pool/contrib/z/zfs-linux/libzfs7linux_2.4.5-1_arm64.deb"
+sha256 = "6b88454f9a53bb6530defe8c4020c37818db7827484497ac8fa62b66b444a10b"
+
+[files.libzpool7linux]
+group = "zfs-userspace"
+url = "debian:pool/contrib/z/zfs-linux/libzpool7linux_2.4.5-1_arm64.deb"
+sha256 = "7c0ac172ca9357a68b1597a4c47b778efa3ab5de02b7bf3dbf4011b1b0d1fe67"
+
+[files.zfsutils-linux]
+group = "zfs-userspace"
+url = "debian:pool/contrib/z/zfs-linux/zfsutils-linux_2.4.5-1_arm64.deb"
+sha256 = "bb9920c830bd4fb87f09b9cf78dceb6e4cdd357307e8a75716bcb74dd05748d1"
+
+[files.zfs-dkms]
+group = "zfs-source"
+url = "debian:pool/contrib/z/zfs-linux/zfs-dkms_2.4.5-1_all.deb"
+sha256 = "7ba9cf33cd6020c8804b5d87d8e2ff13dc9df37ebc2ebfc1472a498e327d2c50"
+
+# zed (+ zedlets) and zinject (only the binary from zfs-test), same release (nas/install-nas.sh).
+[files.zfs-zed]
+group = "zfs-nas"
+url = "debian:pool/contrib/z/zfs-linux/zfs-zed_2.4.5-1_arm64.deb"
+sha256 = "50ebbb1a2824d3a747ad328a3d81db428bab8a1b8473d1810a4ca0f926adf716"
+
+[files.zfs-test]
+group = "zfs-nas"
+url = "debian:pool/contrib/z/zfs-linux/zfs-test_2.4.5-1_arm64.deb"
+sha256 = "21edccf4c9f93b08a08e451816459d370270bf33c57b9fc728933eacdfcbf34d"
+
+# makedumpfile 1.8.0 from sid: trixie's 1.7.6 can't find free pages on a 7.x kernel (build-image.sh).
+[files.makedumpfile]
+group = "sid-extra"
+url = "debian:pool/main/m/makedumpfile/makedumpfile_1.8.0-1_arm64.deb"
+sha256 = "71173df1544a7235706e5e5378abc15710c8b9b1c43a9e9f96c910c7badf9bd0"
+
+# Docker CE from Docker's trixie repository (image/docker/install-docker.sh). Bump from
+# https://download.docker.com/linux/debian/dists/trixie/stable/binary-arm64/Packages.
+[files.docker-ce]
+group = "docker"
+url = "docker:dists/trixie/pool/stable/arm64/docker-ce_29.10.1-1~debian.13~trixie_arm64.deb"
+sha256 = "036b3b9c4d2acc68e8c00792c00d28c2f3f662cf20d0795a01cc0a7e013d1c88"
+
+[files.docker-ce-cli]
+group = "docker"
+url = "docker:dists/trixie/pool/stable/arm64/docker-ce-cli_29.10.1-1~debian.13~trixie_arm64.deb"
+sha256 = "ececfa5d139abd2670efa03bfe64838cb3b524892a251e72020cffe422276e76"
+
+[files.containerd-io]
+group = "docker"
+url = "docker:dists/trixie/pool/stable/arm64/containerd.io_2.4.2-4~debian.13~trixie_arm64.deb"
+sha256 = "057450cec423651ad5343542247bb54604158930d6622d8a3c358bcb65d34b1a"
+
+[files.docker-compose-plugin]
+group = "docker"
+url = "docker:dists/trixie/pool/stable/arm64/docker-compose-plugin_5.8.1-1~debian.13~trixie_arm64.deb"
+sha256 = "9a1f6fa6c63624a88f0e4eee40ed727e9e31de934e98462f4ece68b37ab4f016"
+
+# Initramfs: busybox-static 1.38 (sid) and dropbear built from source (initramfs/build.sh).
+[files.busybox-static]
+group = "initramfs"
+url = "debian:pool/main/b/busybox/busybox-static_1.38.0-3+b2_arm64.deb"
+sha256 = "1b094307f3d13b2b15841cf42ba2c8610e8f9b7fa1fbe141f762442e609bc89e"
+
+[files.dropbear-src]
+group = "initramfs"
+url = "https://matt.ucc.asn.au/dropbear/releases/dropbear-2026.95.tar.bz2"
+sha256 = "931b8ed5e8f5493951af656bf0e52164e7cc49a073f8942fabb580472680ad36"
+
+# The jump into our kernel from QTS 4.2.8: kexec-tools and kexec_mod built by
+# kexec-mod-qts42/build.sh against QTS's GPL kernel tree. Not rebuilt by the image build (that
+# needs the 1.3 GB QTS GPL tarball); these are the exact binaries every slot release since m1
+# carried, seeded into the cache from the build host's /var/tmp/qnap-stage4.
+[files.kexec]
+group = "kexec"
+dest = "kexec"
+url = "local:/var/tmp/qnap-stage4/kexec"
+sha256 = "9ada8641bba92dff185a0ccf302cd3d2b94574ad17fd449f450a7b0507795faa"
+
+[files.kexec_mod]
+group = "kexec"
+dest = "kexec_mod.ko"
+url = "local:/var/tmp/qnap-stage4/kexec_mod.ko"
+sha256 = "4a7946f8d615d1a1f1f41daa6bd4936a81d4e7b2fa415364fbe758571ca1074f"
+
+[files.kexec_mod_arm64]
+group = "kexec"
+dest = "kexec_mod_arm64.ko"
+url = "local:/var/tmp/qnap-stage4/kexec_mod_arm64.ko"
+sha256 = "94fb9677a391a333f1fe6084eac907c07180bde726c7bc682b4f565e705d9b0c"

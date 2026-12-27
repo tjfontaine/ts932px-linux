@@ -1,0 +1,94 @@
+#!/bin/sh
+# ts-io-bench: the same disk benchmark on QTS 4.2.8 and on our 7.3 system, for "how do the HDDs and
+# SSDs perform in QTS versus our kernel" (TJ, 2026-12-09). Runs ON THE BOX, fed over SSH, with a fio
+# bundle (the image's fio + its libraries + ld.so, unpacked in RAM at $FIO_DIR; nothing is installed
+# on QTS's flash or disks):
+#   ssh <box> 'mkdir -p /tmp/iob && tar -C /tmp/iob -xzf -' < fio-bundle.tgz
+#   ssh <box> 'sh -s run <label> [reps]' < ts-io-bench          (prints the result directory)
+#
+# Disks are found by what they are, not by their letter (QTS and 7.3 name them differently):
+#   HDDs: rotational, 7814037168 sectors (the five 4 TB drives). READ ONLY: every HDD job runs with
+#         fio --readonly, which refuses any write. Outer zone = offset 0; mid-disk = offset 50 %.
+#   SSD:  the 1 TB SSD whose GPT has a partition named ts-satatest (the log SSD; never the other one).
+#         Reads on the raw disk; writes ONLY to its partition 10 (ts-satatest, 128 GiB), size-capped.
+# Per rep: per HDD seq 1M QD1/QD32 and rand 4k QD1/QD32 (outer), seq 1M QD32 mid-disk; all HDDs in
+# parallel seq 1M QD32; SSD reads seq 1M QD32, rand 4k QD1/QD32; SSD writes seq 1M QD32 3 GiB,
+# rand 4k QD1 and QD32 for 15 s each. SSD writes per rep ~5.6 GB (SMART 246), only in the first
+# SSDW_REPS reps (default all) to stay in the wear budget (coordinator 12-09).
+# Also records: fio version, scheduler, queue depth (NCQ), SATA link speeds, /proc/stat around each
+# job (CPU and IRQ time per core), /proc/interrupts, SMART 246 is read by the caller.
+set -u
+FIO_DIR=${FIO_DIR:-/tmp/iob}
+FIO="$FIO_DIR/ld-linux-aarch64.so.1 --library-path $FIO_DIR/lib $FIO_DIR/fio"
+RT=${RT:-20}
+
+hdds() {
+  for b in /sys/block/sd*; do
+    [ "$(cat $b/queue/rotational)" = 1 ] && [ "$(cat $b/size)" = 7814037168 ] && echo /dev/${b##*/}
+  done
+}
+ssd() {
+  for b in /sys/block/sd*; do
+    [ "$(cat $b/size)" = 1953525168 ] || continue
+    dd if=/dev/${b##*/} bs=512 skip=2 count=32 2>/dev/null | tr -d '\000' | grep -q ts-satatest && { echo /dev/${b##*/}; return; }
+  done
+}
+
+job() { # job <name> <fio args...>: one fio run, JSON out, /proc/stat before and after
+  jn=$1; shift
+  cat /proc/stat > $O/$jn.stat0
+  $FIO --output-format=json --output=$O/$jn.json --direct=1 --ioengine=libaio "$@" > $O/$jn.err 2>&1
+  rc=$?
+  cat /proc/stat > $O/$jn.stat1
+  [ -d /run/ts ] && touch /run/keep   # our system: keep the box up (ts-init removes the file each time it sees it)
+  echo "$jn rc=$rc"
+}
+
+case ${1:-} in
+run)
+  L=${2:?label}; REPS=${3:-3}
+  O=/tmp/iob/out-$L; mkdir -p $O
+  H=$(hdds); S=$(ssd)
+  [ -n "$S" ] || { echo "ABORT: log SSD (ts-satatest) not found"; exit 1; }
+  W=${S}10
+  [ -b $W ] && [ "$(cat /sys/block/${S#/dev/}/${S#/dev/}10/size)" = 268435456 ] || { echo "ABORT: $W is not the 128 GiB ts-satatest"; exit 1; }
+  [ $(echo $H | wc -w) = 5 ] || echo "warning: $(echo $H | wc -w) HDDs found: $H"
+  { echo "label=$L reps=$REPS date=$(date -u +%Y%m%dT%H%M%SZ)"; uname -a; cat /proc/cmdline
+    echo "fio=$($FIO --version)"; echo "hdds=$H"; echo "ssd=$S write_target=$W"
+    for d in $H $S; do b=/sys/block/${d#/dev/}
+      echo "$d model=$(cat $b/device/model 2>/dev/null | tr -s ' ') sched=$(cat $b/queue/scheduler) qd=$(cat $b/device/queue_depth 2>/dev/null) nr_req=$(cat $b/queue/nr_requests) path=$(readlink -f $b/device | sed 's#.*/\(0000:[^/]*\)/ata\([0-9]*\)/.*#\1 ata\2#')"; done
+    for l in /sys/class/ata_link/*; do [ -r $l/sata_spd ] && echo "${l##*/} sata_spd=$(cat $l/sata_spd)"; done
+    dmesg 2>/dev/null | grep -E 'SATA link up|NCQ' | tail -16
+    grep -c processor /proc/cpuinfo; cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null
+  } > $O/info 2>&1
+  cat /proc/interrupts > $O/interrupts.0
+  r=1
+  while [ $r -le $REPS ]; do
+    for d in $H; do n=${d#/dev/}
+      job r$r-hdd-$n-seq1m-qd1   --readonly --name=a --filename=$d --rw=read     --bs=1m --iodepth=1  --runtime=$RT --time_based
+      job r$r-hdd-$n-seq1m-qd32  --readonly --name=a --filename=$d --rw=read     --bs=1m --iodepth=32 --runtime=$RT --time_based
+      job r$r-hdd-$n-rand4k-qd1  --readonly --name=a --filename=$d --rw=randread --bs=4k --iodepth=1  --runtime=$RT --time_based --randrepeat=0
+      job r$r-hdd-$n-rand4k-qd32 --readonly --name=a --filename=$d --rw=randread --bs=4k --iodepth=32 --runtime=$RT --time_based --randrepeat=0
+      job r$r-hdd-$n-mid-seq1m-qd32 --readonly --name=a --filename=$d --rw=read  --bs=1m --iodepth=32 --runtime=$RT --time_based --offset=50%
+    done
+    args=; for d in $H; do args="$args --name=${d#/dev/} --filename=$d"; done
+    job r$r-hdd-all-seq1m-qd32 --readonly --rw=read --bs=1m --iodepth=32 --runtime=$RT --time_based --group_reporting=0 $args
+    job r$r-ssd-seq1m-qd32  --readonly --name=a --filename=$S --rw=read     --bs=1m --iodepth=32 --runtime=$RT --time_based
+    job r$r-ssd-rand4k-qd1  --readonly --name=a --filename=$S --rw=randread --bs=4k --iodepth=1  --runtime=$RT --time_based --randrepeat=0
+    job r$r-ssd-rand4k-qd32 --readonly --name=a --filename=$S --rw=randread --bs=4k --iodepth=32 --runtime=$RT --time_based --randrepeat=0
+    if [ $r -le ${SSDW_REPS:-$REPS} ]; then
+    job r$r-ssdw-seq1m-qd32  --name=a --filename=$W --rw=write     --bs=1m --iodepth=32 --size=3g --end_fsync=1
+    job r$r-ssdw-rand4k-qd1  --name=a --filename=$W --rw=randwrite --bs=4k --iodepth=1  --runtime=15 --time_based --size=8g --randrepeat=0
+    job r$r-ssdw-rand4k-qd32 --name=a --filename=$W --rw=randwrite --bs=4k --iodepth=32 --runtime=15 --time_based --size=8g --randrepeat=0
+    fi
+    r=$((r + 1))
+  done
+  cat /proc/interrupts > $O/interrupts.1
+  echo "done: $O" ;;
+longwrite) # longwrite <label> <GiB>: one sequential write to ts-satatest to show where the SLC cache ends
+  L=${2:?label}; G=${3:-12}; O=/tmp/iob/out-$L; mkdir -p $O; S=$(ssd); W=${S}10
+  [ -b $W ] && [ "$(cat /sys/block/${S#/dev/}/${S#/dev/}10/size)" = 268435456 ] || { echo "ABORT: no ts-satatest"; exit 1; }
+  job longwrite --name=a --filename=$W --rw=write --bs=1m --iodepth=32 --size=${G}g --write_bw_log=$O/longwrite --log_avg_msec=1000
+  echo "done: $O" ;;
+*) sed -n '2,20p' "$0"; exit 2 ;;
+esac

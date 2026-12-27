@@ -1,0 +1,89 @@
+From feaa9be550643379bd40211410168b0f6772aedd Mon Sep 17 00:00:00 2001
+From: Timothy J Fontaine <tjfontaine@atxconsulting.com>
+Date: Tue, 8 Dec 2026 09:11:59 -0800
+Subject: [PATCH] kexec: pcie_keep=1 skips QTS's al_nas_do_pcie_reset()
+ (patched to RET) so the external PCIe links stay trained
+
+---
+ kernel/arch/arm64/modules.disk |  1 +
+ kernel/kexec_core.c            | 32 ++++++++++++++++++++++++++++++++
+ kernel/modules.disk            |  2 ++
+ 3 files changed, 35 insertions(+)
+ create mode 100644 kernel/arch/arm64/modules.disk
+ create mode 100644 kernel/modules.disk
+
+diff --git a/kernel/arch/arm64/modules.disk b/kernel/arch/arm64/modules.disk
+new file mode 100644
+index 0000000..527c151
+--- /dev/null
++++ b/kernel/arch/arm64/modules.disk
+@@ -0,0 +1 @@
++kernel//var/tmp/qnap-gpl/kexec-mod/kernel/arch/arm64/kexec_mod_arm64.ko
+diff --git a/kernel/kexec_core.c b/kernel/kexec_core.c
+index 5998e13..f3ef328 100644
+--- a/kernel/kexec_core.c
++++ b/kernel/kexec_core.c
+@@ -665,6 +665,7 @@ int kexec_load_disabled;
+  * the line just before the jump. pcie_release=0 skips this.
+  */
+ #include <linux/gpio.h>
++#include <linux/kallsyms.h>
+ #include <linux/delay.h>
+ static int pcie_release = 1;
+ module_param(pcie_release, int, 0644);
+@@ -688,6 +689,36 @@ static void kexec_release_pcie_reset(void)
+ 	mdelay(200);
+ }
+ 
++/*
++ * pcie_keep=1: stop QTS's restart path from asserting PERST# at all, so the external PCIe
++ * links stay trained the way U-Boot left them (our kernel cannot retrain them from reset).
++ * kernel_restart_prepare() calls al_nas_do_pcie_reset() directly and kallsyms has no data
++ * symbols to rebuild the sequence by hand, so its first instruction becomes RET.
++ * This only happens on the way out: the next thing that runs is the new kernel.
++ */
++static int pcie_keep;
++module_param(pcie_keep, int, 0644);
++MODULE_PARM_DESC(pcie_keep, "Skip QTS's 5 s external PCIe reset during the jump (default = 0)");
++
++static void kexec_skip_pcie_reset(void)
++{
++	int (*patch)(void *, u32);
++	void *fn;
++	int r;
++
++	if (!pcie_keep)
++		return;
++	fn = (void *)kallsyms_lookup_name("al_nas_do_pcie_reset");
++	patch = (void *)kallsyms_lookup_name("aarch64_insn_patch_text_nosync");
++	if (!fn || !patch) {
++		pr_emerg("kexec: pcie_keep: symbols missing (fn=%p patch=%p); reset not skipped\n", fn, patch);
++		return;
++	}
++	r = patch(fn, 0xd65f03c0);	/* RET */
++	pr_emerg("kexec: pcie_keep: al_nas_do_pcie_reset at %p patched to RET (%d); insn now %08x\n",
++		 fn, r, *(u32 *)fn);
++}
++
+ int kernel_kexec(void)
+ {
+        int error = 0;
+@@ -701,6 +732,7 @@ int kernel_kexec(void)
+ 
+        {
+ 	       kexec_in_progress = true;
++	       kexec_skip_pcie_reset();
+ 	       kernel_restart_prepare(NULL);
+ 	       migrate_to_reboot_cpu();
+ 
+diff --git a/kernel/modules.disk b/kernel/modules.disk
+new file mode 100644
+index 0000000..cb3e760
+--- /dev/null
++++ b/kernel/modules.disk
+@@ -0,0 +1,2 @@
++kernel//var/tmp/qnap-gpl/kexec-mod/kernel/kexec_mod.ko
++kernel//var/tmp/qnap-gpl/kexec-mod/kernel/arch/arm64/kexec_mod_arm64.ko
+-- 
+2.47.3
+

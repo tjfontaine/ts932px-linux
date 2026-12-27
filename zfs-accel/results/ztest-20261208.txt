@@ -1,0 +1,35 @@
+== ztest run 1
+Pass   1, Complete,   0 ENOSPC, 20.4% of  992M used,  21% done,    3m57s to go
+Pass   2,  SIGKILL,   0 ENOSPC, 31.7% of 1.09G used,  47% done,    2m38s to go
+Pass   3,  SIGKILL,   0 ENOSPC, 26.5% of 1.66G used,  65% done,    1m45s to go
+Pass   4,  SIGKILL,   0 ENOSPC, 26.4% of 1.66G used,  72% done,    1m23s to go
+libzpool: WARNING: pool 'ztest' system hostid not set, aborted import during open
+ASSERT at cmd/ztest.c:8695:ztest_run()
+VERIFY3S(error, ==, ENOENT) failed (121 == 0x2)
+== ztest run 2
+Pass   1,  SIGKILL,   0 ENOSPC, 24.5% of 3.00G used,  10% done,    4m28s to go
+Pass   2,  SIGKILL,   0 ENOSPC, 32.9% of 3.50G used,  31% done,    3m26s to go
+Pass   3,  SIGKILL,   0 ENOSPC, 34.2% of 3.50G used,  37% done,    3m10s to go
+Pass   4,  SIGKILL,   0 ENOSPC, 55.9% of 3.50G used,  56% done,    2m11s to go
+Pass   5,  SIGKILL,   0 ENOSPC, 50.7% of 3.50G used,  65% done,    1m44s to go
+Pass   6,  SIGKILL,   0 ENOSPC, 55.5% of 3.50G used,  77% done,    1m10s to go
+Pass   7,  SIGKILL,   0 ENOSPC, 66.1% of 3.50G used, 100% done,       1s to go
+7 killed, 0 completed, 100% kill rate
+== ztest run 3
+Pass   1,  SIGKILL,   0 ENOSPC,  4.7% of 1.94G used,  24% done,    3m03s to go
+Pass   2,  SIGKILL,   0 ENOSPC,  3.2% of    4G used,  52% done,    1m55s to go
+Pass   3,  SIGKILL,   0 ENOSPC,  3.2% of 5.09G used,  67% done,    1m19s to go
+Pass   4,  SIGKILL,   0 ENOSPC,  2.7% of 5.09G used,  85% done,      35s to go
+Pass   5,  SIGKILL,   0 ENOSPC,  2.7% of 5.09G used,  90% done,      24s to go
+Pass   6, Complete,   0 ENOSPC,  1.8% of 7.16G used, 100% done,       0s to go
+5 killed, 1 completed, 83% kill rate
+== ztest run 4
+Pass   1,  SIGKILL,   0 ENOSPC,  5.7% of 1.72G used,  22% done,    3m07s to go
+Pass   2,  SIGKILL,   0 ENOSPC,  6.0% of 1.94G used,  32% done,    2m42s to go
+Pass   3,  SIGKILL,   0 ENOSPC,  5.2% of 2.38G used,  41% done,    2m21s to go
+== ztest run 5
+Pass   1,  SIGKILL,   0 ENOSPC, 13.1% of 1.09G used,  21% done,    3m10s to go
+Pass   2, Complete,   0 ENOSPC,  8.3% of 2.06G used,  50% done,    2m00s to go
+Pass   3,  SIGKILL,   0 ENOSPC,  3.8% of 5.09G used,  70% done,    1m11s to go
+Pass   4,  SIGKILL,   0 ENOSPC,  4.3% of 5.22G used,  97% done,       8s to go
+3 killed, 1 completed, 75% kill rate

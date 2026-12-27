@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Scan the repository for house-specific or private data before publishing.
+# Exit 0 if clean, 1 if any match is found.
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
+
+# Patterns that must never appear in the public upstream repo.
+# Add new patterns here as needed.
+PATTERNS=(
+  'tanagataine'
+  'clemlumber'
+  '131 Parker'
+  'etanaka'
+  'emily'
+  '\bwillow\b'
+  '\bcarrick\b'
+  '\bct10[0-9]\b'
+  '\bCT 10[0-9]\b'
+  '192\.168\.[0-9]+\.[0-9]+'
+  '10\.[0-9]+\.[0-9]+\.[0-9]+'
+  '100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\.[0-9]+\.[0-9]+'
+  'ssh-ed25519 AAAA'
+  'ssh-rsa AAAA'
+  'BEGIN (OPENSSH|RSA|EC) PRIVATE KEY'
+  'tskey-'
+)
+
+FAILED=0
+for pat in "${PATTERNS[@]}"; do
+  if hits=$(rg -n -i --hidden --glob '!.git/**' --glob '!tools/ts-leak-check' -e "$pat" . 2>/dev/null | grep -v 'example: for ip = 192\.168\.1\.2' || true); [ -n "$hits" ]; then
+    echo "=== LEAK MATCH: $pat ==="
+    echo "$hits" | head -n 30
+    count=$(echo "$hits" | wc -l)
+    if [ "$count" -gt 30 ]; then
+      echo "... ($count total matches)"
+    fi
+    echo
+    FAILED=1
+  fi
+done
+
+if [ "$FAILED" -eq 0 ]; then
+  echo "ts-leak-check: CLEAN"
+else
+  echo "ts-leak-check: FAILED (review matches above before publishing)"
+  exit 1
+fi

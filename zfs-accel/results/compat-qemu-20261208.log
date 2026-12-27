@@ -1,0 +1,305 @@
+== boot stock p1 cpu=cortex-a57 22:06:10
+== exit after 88s
+=== phase p1 module stock 2026-12-09T06:06:14Z kernel 7.3.8-qnap-ts932px+
+zfs module: 2.4.5-1 srcversion 5598CC1E23A98831D99E3AA
+icp_gcm_impl: cycle [fastest] generic  icp_aes_impl: cycle [fastest] generic 
+backend: ICP
+data disks: /dev/sdc1 /dev/sdd1 /dev/sde1 /dev/sdf1 /dev/sdg1 /dev/sdh1
+tank	off
+tank/ccm	aes-256-ccm
+tank/enc	aes-256-gcm
+tank/enc/big	aes-256-gcm
+tank/enc/dd	aes-256-gcm
+tank/enc/vol	aes-256-gcm
+tank/plain	off
+16+0 records in
+16+0 records out
+manifest /payload/manifests/A: 217 files
+manifest /payload/manifests/Abig: 217 files
+manifest /payload/manifests/Accm: 217 files
+dedupratio after stock wrote f1: 1.00x
+PASS: raw send -R tank/enc@a (55921260 bytes)
+PASS: raw send tank/ccm@a
+PASS: export
+=== end phase p1 rc=0 2026-12-09T06:07:38Z
+== boot kcapi p2 cpu=cortex-a57 22:07:38
+== exit after 147s
+=== phase p2 module kcapi 2026-12-09T06:07:42Z kernel 7.3.8-qnap-ts932px+
+zfs module: 2.4.5-1 srcversion 3FFE0C063BEA9F6D9B2533F
+icp_gcm_impl: cycle [fastest] generic  icp_aes_impl: cycle [fastest] generic 
+backend: kernel crypto API (zio_crypt_aead_create present)
+data disks: /dev/sdc1 /dev/sdd1 /dev/sde1 /dev/sdf1 /dev/sdg1 /dev/sdh1
+PASS: zpool import 
+PASS: load-key tank/ccm (available)
+PASS: load-key tank/enc (available)
+PASS: sha256 of /tank/enc/a matches A (217 files)
+PASS: sha256 of /tank/enc/big/a matches Abig (217 files)
+PASS: sha256 of /tank/ccm/a matches Accm (217 files)
+PASS: zvol 16 MiB sha256 matches
+PASS: dedup file f1 matches its source
+  scan: scrub repaired 0B in 00:00:02 with 0 errors on Wed Dec  9 06:08:31 2026
+config:
+	NAME        STATE     READ WRITE CKSUM
+	tank        ONLINE       0     0     0
+	  raidz2-0  ONLINE       0     0     0
+	    sdc1    ONLINE       0     0     0
+	    sdd1    ONLINE       0     0     0
+	    sde1    ONLINE       0     0     0
+	    sdf1    ONLINE       0     0     0
+	    sdg1    ONLINE       0     0     0
+	    sdh1    ONLINE       0     0     0
+errors: No known data errors
+PASS: scrub clean, no errors
+PASS: raw recv of the stock stream
+PASS: raw recv of the stock ccm stream
+PASS: load-key tank/recvA (available)
+PASS: load-key tank/recvccm (available)
+PASS: sha256 of /tank/recvA/a matches A (217 files)
+PASS: sha256 of /tank/recvA/big/a matches Abig (217 files)
+PASS: sha256 of /tank/recvccm/a matches Accm (217 files)
+manifest /payload/manifests/B: 217 files
+manifest /payload/manifests/Bbig: 217 files
+manifest /payload/manifests/Bccm: 217 files
+dedupratio after kcapi wrote the same 8 MiB as f2: 3.00x
+PASS: kcapi ciphertext+MAC identical to stock's: f2 dedups against f1 (ratio 3.00x; 3 refs = stock f1, raw-received f1, kcapi f2; 1.50x if f2 had not deduped)
+DDT-sha256: version=1 [FDT]; flags=0x03 [FLAT LOG]; rootobj=165
+DDT-sha256-zap-duplicate: dspace=73728; mspace=65536; entries=64
+DDT-log-sha256-0: flags=0x01 [FLUSHING]; obj=166; len=0; txg=78; entries=0
+DDT-log-sha256-1: flags=0x00; obj=167; len=0; txg=107; entries=0
+DDT histogram (aggregated over all DDTs):
+bucket              allocated                       referenced          
+______   ______________________________   ______________________________
+refcnt   blocks   LSIZE   PSIZE   DSIZE   blocks   LSIZE   PSIZE   DSIZE
+------   ------   -----   -----   -----   ------   -----   -----   -----
+     2       64      8M      8M   7.99M      192     24M     24M   24.0M
+ Total       64      8M      8M   7.99M      192     24M     24M   24.0M
+dedup = 3.00, compress = 1.00, copies = 1.00, dedup * compress / copies = 3.00
+PASS: change-key tank/enc (rewrapped by kcapi)
+PASS: raw incremental send @a..@b
+PASS: raw full send tank/enc@b
+PASS: raw incremental send ccm
+4 / 4 key(s) successfully unloaded
+PASS: load-key tank/ccm (available)
+PASS: load-key tank/enc (available)
+PASS: load-key tank/recvA (available)
+PASS: load-key tank/recvccm (available)
+PASS: export
+=== end phase p2 rc=0 2026-12-09T06:10:05Z
+== boot stock p3 cpu=cortex-a57 22:10:05
+== exit after 143s
+=== phase p3 module stock 2026-12-09T06:10:09Z kernel 7.3.8-qnap-ts932px+
+zfs module: 2.4.5-1 srcversion 5598CC1E23A98831D99E3AA
+icp_gcm_impl: cycle [fastest] generic  icp_aes_impl: cycle [fastest] generic 
+backend: ICP
+data disks: /dev/sdc1 /dev/sdd1 /dev/sde1 /dev/sdf1 /dev/sdg1 /dev/sdh1
+PASS: zpool import 
+PASS: load-key tank/ccm (available)
+PASS: load-key tank/enc (available)
+PASS: load-key tank/recvA (available)
+PASS: load-key tank/recvccm (available)
+PASS: sha256 of /tank/enc/a matches A (217 files)
+PASS: sha256 of /tank/enc/big/a matches Abig (217 files)
+PASS: sha256 of /tank/ccm/a matches Accm (217 files)
+PASS: sha256 of /tank/enc/b matches B (217 files)
+PASS: sha256 of /tank/enc/big/b matches Bbig (217 files)
+PASS: sha256 of /tank/ccm/b matches Bccm (217 files)
+PASS: sha256 of /tank/recvA/a matches A (217 files)
+PASS: dedup f2 (kcapi) matches source
+PASS: dedupratio still 3.00x
+  scan: scrub repaired 0B in 00:00:07 with 0 errors on Wed Dec  9 06:11:29 2026
+config:
+	NAME        STATE     READ WRITE CKSUM
+	tank        ONLINE       0     0     0
+	  raidz2-0  ONLINE       0     0     0
+	    sdc1    ONLINE       0     0     0
+	    sdd1    ONLINE       0     0     0
+	    sde1    ONLINE       0     0     0
+	    sdf1    ONLINE       0     0     0
+	    sdg1    ONLINE       0     0     0
+	    sdh1    ONLINE       0     0     0
+errors: No known data errors
+PASS: scrub clean, no errors
+PASS: raw recv of kcapi's full stream
+PASS: raw recv of kcapi's incremental onto recvA
+PASS: raw recv of kcapi's ccm incremental
+PASS: load-key tank/recvA (available)
+PASS: load-key tank/recvB (available)
+PASS: load-key tank/recvccm (available)
+PASS: sha256 of /tank/recvB/a matches A (217 files)
+PASS: sha256 of /tank/recvB/b matches B (217 files)
+PASS: sha256 of /tank/recvB/big/b matches Bbig (217 files)
+PASS: sha256 of /tank/recvA/b matches B (217 files)
+PASS: sha256 of /tank/recvccm/b matches Bccm (217 files)
+NAME             USED  ENCRYPTION   ENCROOT       KEYSTATUS
+tank             787M  off          -             -
+tank/ccm        32.8M  aes-256-ccm  tank/ccm      available
+tank/enc         165M  aes-256-gcm  tank/enc      available
+tank/enc/big    32.7M  aes-256-gcm  tank/enc      available
+tank/enc/dd     16.6M  aes-256-gcm  tank/enc      available
+tank/enc/vol    83.3M  aes-256-gcm  tank/enc      available
+tank/plain       217M  off          -             -
+tank/recvA       167M  aes-256-gcm  tank/recvA    available
+tank/recvA/big  33.2M  aes-256-gcm  tank/recvA    available
+tank/recvA/dd   16.7M  aes-256-gcm  tank/recvA    available
+tank/recvA/vol  83.3M  aes-256-gcm  tank/recvA    available
+tank/recvB       167M  aes-256-gcm  tank/recvB    available
+tank/recvB/big  33.2M  aes-256-gcm  tank/recvB    available
+tank/recvB/dd   16.7M  aes-256-gcm  tank/recvB    available
+tank/recvB/vol  83.3M  aes-256-gcm  tank/recvB    available
+tank/recvccm    33.4M  aes-256-ccm  tank/recvccm  available
+PASS: export
+=== end phase p3 rc=0 2026-12-09T06:12:28Z
+== boot kcapi p4 cpu=cortex-a57 22:12:34
+== exit after 50s
+=== phase p4 module kcapi 2026-12-09T06:12:38Z kernel 7.3.8-qnap-ts932px+
+zfs module: 2.4.5-1 srcversion 3FFE0C063BEA9F6D9B2533F
+icp_gcm_impl: cycle [fastest] generic  icp_aes_impl: cycle [fastest] generic 
+backend: kernel crypto API (zio_crypt_aead_create present)
+data disks: /dev/sdc1 /dev/sdd1 /dev/sde1 /dev/sdf1 /dev/sdg1 /dev/sdh1
+PASS: zpool import 
+PASS: load-key tank/ccm (available)
+PASS: load-key tank/enc (available)
+PASS: load-key tank/recvA (available)
+PASS: load-key tank/recvB (available)
+PASS: load-key tank/recvccm (available)
+manifest /payload/manifests/zilk: 6 files
+files written with sync=always; powering off without export or txg sync
+=== end phase p4 rc=0 2026-12-09T06:13:24Z
+== boot stock p5 cpu=cortex-a57 22:13:24
+== exit after 52s
+=== phase p5 module stock 2026-12-09T06:13:28Z kernel 7.3.8-qnap-ts932px+
+zfs module: 2.4.5-1 srcversion 5598CC1E23A98831D99E3AA
+icp_gcm_impl: cycle [fastest] generic  icp_aes_impl: cycle [fastest] generic 
+backend: ICP
+data disks: /dev/sdc1 /dev/sdd1 /dev/sde1 /dev/sdf1 /dev/sdg1 /dev/sdh1
+PASS: import after crash
+PASS: load-key tank/ccm (available)
+PASS: load-key tank/enc (available)
+PASS: load-key tank/recvA (available)
+PASS: load-key tank/recvB (available)
+PASS: load-key tank/recvccm (available)
+PASS: sha256 of /tank/enc/zilk matches zilk (6 files)
+manifest /payload/manifests/zils: 6 files
+files written with sync=always; powering off without export or txg sync
+=== end phase p5 rc=0 2026-12-09T06:14:16Z
+== boot kcapi p6 cpu=cortex-a57 22:14:16
+== exit after 50s
+=== phase p6 module kcapi 2026-12-09T06:14:20Z kernel 7.3.8-qnap-ts932px+
+zfs module: 2.4.5-1 srcversion 3FFE0C063BEA9F6D9B2533F
+icp_gcm_impl: cycle [fastest] generic  icp_aes_impl: cycle [fastest] generic 
+backend: kernel crypto API (zio_crypt_aead_create present)
+data disks: /dev/sdc1 /dev/sdd1 /dev/sde1 /dev/sdf1 /dev/sdg1 /dev/sdh1
+PASS: import after crash
+PASS: load-key tank/ccm (available)
+PASS: load-key tank/enc (available)
+PASS: load-key tank/recvA (available)
+PASS: load-key tank/recvB (available)
+PASS: load-key tank/recvccm (available)
+PASS: sha256 of /tank/enc/zils matches zils (6 files)
+PASS: sha256 of /tank/enc/zilk matches zilk (6 files)
+PASS: sha256 of /tank/enc/a matches A (217 files)
+PASS: sha256 of /tank/enc/b matches B (217 files)
+  scan: scrub repaired 0B in 00:00:02 with 0 errors on Wed Dec  9 06:15:05 2026
+config:
+	NAME        STATE     READ WRITE CKSUM
+	tank        ONLINE       0     0     0
+	  raidz2-0  ONLINE       0     0     0
+	    sdc1    ONLINE       0     0     0
+	    sdd1    ONLINE       0     0     0
+	    sde1    ONLINE       0     0     0
+	    sdf1    ONLINE       0     0     0
+	    sdg1    ONLINE       0     0     0
+	    sdh1    ONLINE       0     0     0
+errors: No known data errors
+PASS: scrub clean, no errors
+PASS: export
+=== end phase p6 rc=0 2026-12-09T06:15:06Z
+== boot kcapi p7 cpu=cortex-a57 22:15:20
+== exit after 35s
+=== phase p7 module kcapi 2026-12-09T06:15:22Z kernel 7.3.8-qnap-ts932px+
+zfs module: 2.4.5-1 srcversion 3FFE0C063BEA9F6D9B2533F
+icp_gcm_impl: cycle [fastest] generic  icp_aes_impl: cycle [fastest] generic 
+backend: kernel crypto API (zio_crypt_aead_create present)
+data disks: /dev/sdc1 /dev/sdd1 /dev/sde1 /dev/sdf1 /dev/sdg1 /dev/sdh1
+PASS: zpool import 
+PASS: load-key tank/ccm (available)
+PASS: load-key tank/enc (available)
+PASS: load-key tank/recvA (available)
+PASS: load-key tank/recvB (available)
+PASS: load-key tank/recvccm (available)
+manifest /payload/manifests/zilk2: 6 files
+files written with sync=always; powering off without export or txg sync
+=== end phase p7 rc=0 2026-12-09T06:15:55Z
+== boot stock p8 cpu=cortex-a57 22:15:55
+== exit after 62s
+=== phase p8 module stock 2026-12-09T06:15:58Z kernel 7.3.8-qnap-ts932px+
+zfs module: 2.4.5-1 srcversion 5598CC1E23A98831D99E3AA
+icp_gcm_impl: cycle [fastest] generic  icp_aes_impl: cycle [fastest] generic 
+backend: ICP
+data disks: /dev/sdc1 /dev/sdd1 /dev/sde1 /dev/sdf1 /dev/sdg1 /dev/sdh1
+PASS: import after crash
+-- zdb -ivv tank/enc/zilk2 (before key load/mount):
+      1     ZIL header: claim_txg 361, claim_blk_seq 15, claim_lr_seq 19 replay_seq 0, flags 0x3
+      1 		Total               19
+      1 		TX_WRITE2            0
+      1 		TX_WRITE            len  20192, txg 361, seq 5
+      1 		TX_WRITE            len   4192, txg 361, seq 3
+      1 		TX_WRITE            len    296, txg 361, seq 1
+      1 		TX_WRITE            len    192, txg 361, seq 9
+      1 		TX_WRITE            len    192, txg 361, seq 7
+      1 		TX_WRITE            len    192, txg 361, seq 19
+      1 		TX_WRITE            len    192, txg 361, seq 18
+      1 		TX_WRITE            len    192, txg 361, seq 17
+      1 		TX_WRITE            len    192, txg 361, seq 16
+PASS: load-key tank/ccm (available)
+PASS: load-key tank/enc (available)
+PASS: load-key tank/recvA (available)
+PASS: load-key tank/recvB (available)
+PASS: load-key tank/recvccm (available)
+PASS: sha256 of /tank/enc/zilk2 matches zilk2 (6 files)
+-- after replay:
+manifest /payload/manifests/zils2: 6 files
+files written with sync=always; powering off without export or txg sync
+=== end phase p8 rc=0 2026-12-09T06:16:58Z
+== boot kcapi p9 cpu=cortex-a57 22:16:58
+== exit after 73s
+=== phase p9 module kcapi 2026-12-09T06:17:02Z kernel 7.3.8-qnap-ts932px+
+zfs module: 2.4.5-1 srcversion 3FFE0C063BEA9F6D9B2533F
+icp_gcm_impl: cycle [fastest] generic  icp_aes_impl: cycle [fastest] generic 
+backend: kernel crypto API (zio_crypt_aead_create present)
+data disks: /dev/sdc1 /dev/sdd1 /dev/sde1 /dev/sdf1 /dev/sdg1 /dev/sdh1
+PASS: import after crash
+-- zdb -ivv tank/enc/zils2 (before key load/mount):
+      1     ZIL header: claim_txg 383, claim_blk_seq 15, claim_lr_seq 19 replay_seq 0, flags 0x3
+      1 		Total               19
+      1 		TX_WRITE2            0
+      1 		TX_WRITE            len  20192, txg 383, seq 5
+      1 		TX_WRITE            len   4192, txg 383, seq 3
+      1 		TX_WRITE            len    296, txg 383, seq 1
+      1 		TX_WRITE            len    192, txg 383, seq 9
+      1 		TX_WRITE            len    192, txg 383, seq 7
+      1 		TX_WRITE            len    192, txg 383, seq 19
+      1 		TX_WRITE            len    192, txg 383, seq 18
+      1 		TX_WRITE            len    192, txg 383, seq 17
+      1 		TX_WRITE            len    192, txg 383, seq 16
+PASS: load-key tank/ccm (available)
+PASS: load-key tank/enc (available)
+PASS: load-key tank/recvA (available)
+PASS: load-key tank/recvB (available)
+PASS: load-key tank/recvccm (available)
+PASS: sha256 of /tank/enc/zils2 matches zils2 (6 files)
+  scan: scrub repaired 0B in 00:00:09 with 0 errors on Wed Dec  9 06:18:07 2026
+config:
+	NAME        STATE     READ WRITE CKSUM
+	tank        ONLINE       0     0     0
+	  raidz2-0  ONLINE       0     0     0
+	    sdc1    ONLINE       0     0     0
+	    sdd1    ONLINE       0     0     0
+	    sde1    ONLINE       0     0     0
+	    sdf1    ONLINE       0     0     0
+	    sdg1    ONLINE       0     0     0
+	    sdh1    ONLINE       0     0     0
+errors: No known data errors
+PASS: scrub clean, no errors
+PASS: export
+=== end phase p9 rc=0 2026-12-09T06:18:11Z

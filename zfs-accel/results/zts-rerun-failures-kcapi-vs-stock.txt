@@ -1,0 +1,36 @@
+=== module kcapi: kcapi
+[2026-12-09T07:47:59.548156] Test: cli_root/zfs_load-key/setup (run as root) [00:04] [PASS]
+[2026-12-09T07:48:03.556078] Test: cli_root/zfs_load-key/zfs_load-key_all (run as root) [00:03] [FAIL]
+[2026-12-09T07:48:12.414848] Test: cli_root/zfs_load-key/zfs_load-key_location (run as root) [00:08] [FAIL]
+[2026-12-09T07:48:18.250105] Test: cli_root/zfs_load-key/zfs_load-key_recursive (run as root) [00:05] [FAIL]
+[2026-12-09T07:48:20.773222] Test: cli_root/zfs_load-key/cleanup (run as root) [00:02] [PASS]
+[2026-12-09T07:48:34.181839] Test: rsend/setup (run as root) [00:13] [PASS]
+[2026-12-09T07:48:45.698691] Test: rsend/recv_dedup_encrypted_zvol (run as root) [00:11] [FAIL]
+[2026-12-09T07:48:51.759022] Test: rsend/send-wR_encrypted_zvol (run as root) [00:05] [FAIL]
+[2026-12-09T07:49:22.105961] Test: rsend/send_encrypted_hierarchy (run as root) [00:30] [PASS]
+[2026-12-09T07:49:24.146649] Test: rsend/cleanup (run as root) [00:02] [PASS]
+PASS	   5
+FAIL	   5
+grep: : No such file or directory
+  send-wR_encrypted_zvol: ERROR: new_fs -t ext4 /dev/zvol/testpool/testvol exited 1
+  recv_dedup_encrypted_zvol: ERROR: diff /testpool/dedup_encrypted_zvol /dev/zvol/testpool/recv exited 2
+  zfs_load-key_all: cannot create 'testpool/testfs2': Couldn't load libcurl.so.4: libcurl.so.4: cannot open shared object file: No such file or directory
+  zfs_load-key_all: ERROR: zfs create -o encryption=on -o keyformat=passphrase -o keylocation=https://127.0.0.1:55189/PASSPHRASE testpool/testfs2 exited 1
+=== module stock: ICP
+[2026-12-09T07:49:42.912992] Test: cli_root/zfs_load-key/setup (run as root) [00:05] [PASS]
+[2026-12-09T07:49:46.870418] Test: cli_root/zfs_load-key/zfs_load-key_all (run as root) [00:03] [FAIL]
+[2026-12-09T07:49:55.708218] Test: cli_root/zfs_load-key/zfs_load-key_location (run as root) [00:08] [FAIL]
+[2026-12-09T07:50:01.288408] Test: cli_root/zfs_load-key/zfs_load-key_recursive (run as root) [00:05] [FAIL]
+[2026-12-09T07:50:03.324215] Test: cli_root/zfs_load-key/cleanup (run as root) [00:02] [PASS]
+[2026-12-09T07:50:16.366461] Test: rsend/setup (run as root) [00:13] [PASS]
+[2026-12-09T07:50:27.760865] Test: rsend/recv_dedup_encrypted_zvol (run as root) [00:11] [FAIL]
+[2026-12-09T07:50:33.763811] Test: rsend/send-wR_encrypted_zvol (run as root) [00:05] [FAIL]
+[2026-12-09T07:51:04.540623] Test: rsend/send_encrypted_hierarchy (run as root) [00:30] [PASS]
+[2026-12-09T07:51:06.481122] Test: rsend/cleanup (run as root) [00:01] [PASS]
+PASS	   5
+FAIL	   5
+grep: : No such file or directory
+  send-wR_encrypted_zvol: ERROR: new_fs -t ext4 /dev/zvol/testpool/testvol exited 1
+  recv_dedup_encrypted_zvol: ERROR: diff /testpool/dedup_encrypted_zvol /dev/zvol/testpool/recv exited 2
+  zfs_load-key_all: cannot create 'testpool/testfs2': Couldn't load libcurl.so.4: libcurl.so.4: cannot open shared object file: No such file or directory
+  zfs_load-key_all: ERROR: zfs create -o encryption=on -o keyformat=passphrase -o keylocation=https://127.0.0.1:57483/PASSPHRASE testpool/testfs2 exited 1

@@ -1,0 +1,78 @@
+From 672d5ca056c2b3704cef4e10696ad9875c5881d6 Mon Sep 17 00:00:00 2001
+From: Timothy J Fontaine <tjfontaine@atxconsulting.com>
+Date: Mon, 7 Dec 2026 21:38:48 -0800
+Subject: [PATCH 17/20] arm64: dts: amazon: qnap-ts932px: number the SFP+ I2C
+ buses as QTS does
+
+U-Boot passes al_eth the SFP+ cage buses by number (vendor DT ethernet
+port0 i2c-id 1, port2 i2c-id 2). On QTS those are the PCA9543's two
+channels, registered after the root bus. Describe the channels and add
+i2c0-2 aliases so 7.3 gives them the same numbers, and the link manager
+can read the SFP+ modules to detect direct-attach versus optical.
+
+Signed-off-by: Timothy J Fontaine <tjfontaine@atxconsulting.com>
+---
+ arch/arm64/boot/dts/amazon/qnap-ts932px.dts | 28 +++++++++++++++++++++
+ 1 file changed, 28 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/amazon/qnap-ts932px.dts b/arch/arm64/boot/dts/amazon/qnap-ts932px.dts
+index 4d331b2cb..d62b56cb8 100644
+--- a/arch/arm64/boot/dts/amazon/qnap-ts932px.dts
++++ b/arch/arm64/boot/dts/amazon/qnap-ts932px.dts
+@@ -30,6 +30,13 @@ aliases {
+ 		serial0 = &uart0;
+ 		serial1 = &uart1;
+ 		rtc0 = &rtc;
++		/*
++		 * Keep QTS's I2C bus numbers: U-Boot hands al_eth the SFP+
++		 * cages' bus as a number (vendor DT: port 0 -> 1, port 2 -> 2).
++		 */
++		i2c0 = &i2c;
++		i2c1 = &i2c_sfp_a;
++		i2c2 = &i2c_sfp_b;
+ 	};
+ 
+ 	chosen {
+@@ -135,6 +142,7 @@ &msix {
+  * behind the mux: DS1337 RTC at 0x68, an RX8010 RTC node at 0x32 (the same
+  * vendor tree serves the TS-832X, which has that chip), the bay-LED
+  * controller ("pic,722A") at 0x18 and the PCA9543 at 0x70 with no children.
++ * The aliases above keep QTS's bus numbers for the mux channels.
+  */
+ &i2c {
+ 	status = "okay";
+@@ -160,11 +168,31 @@ rtc@32 {
+ 
+ 	/* Bay LED controller at 0x18: no driver, left undescribed. */
+ 
++	/*
++	 * The PCA9543's two channels are the buses QTS numbers i2c-1 and
++	 * i2c-2 (pca954x registers them after the root bus, in channel order),
++	 * and the vendor DT's ethernet port0/port2 "i2c-id" 1 and 2 point at
++	 * them: these are the SFP+ cage buses al_eth reads module EEPROMs on.
++	 * Which cage is on which channel is not stated anywhere; the aliases
++	 * only reproduce QTS's numbering, so al_eth gets the same buses.
++	 */
+ 	i2c-mux@70 {
+ 		compatible = "nxp,pca9543";
+ 		reg = <0x70>;
+ 		#address-cells = <1>;
+ 		#size-cells = <0>;
++
++		i2c_sfp_a: i2c@0 {
++			reg = <0>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++		};
++
++		i2c_sfp_b: i2c@1 {
++			reg = <1>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++		};
+ 	};
+ };
+ 
+-- 
+2.47.3
+

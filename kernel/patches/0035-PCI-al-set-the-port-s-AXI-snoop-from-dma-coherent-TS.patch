@@ -1,0 +1,135 @@
+From 5de74e299a8ed02448e8147ad2da1cb3aa6c2f59 Mon Sep 17 00:00:00 2001
+From: House Agent <house-agent@localhost>
+Date: Wed, 9 Dec 2026 12:57:29 -0800
+Subject: [PATCH] PCI: al: set the port's AXI snoop from dma-coherent; TS-932PX
+ external ports coherent
+
+QNAP's firmware runs both external PCIe ports of the TS-932PX dma-coherent
+and its driver turns the port's AXI master snoop on (override + snoop in
+master_arctl/awctl). The ports are not reset across the kexec from that
+firmware, so they keep snooping (read under 7.3: 0x0c0000bf on both),
+while this kernel ran their devices non-coherent: the same mismatch that
+stalled al_eth's descriptor prefetcher (0027) and was suspected for SATA
+(0030). It is suspected in a drop of the bay-5 ASM1062 (ata9): commands
+timed out about 10 s after boot and the controller reported a received
+target abort.
+
+Set the snoop bits as the vendor HAL does (al_pcie_port_snoop_config():
+override + snoop when the host node is dma-coherent, override alone
+otherwise), log the values, and mark both external ports dma-coherent in
+the TS-932PX DT so that their devices (ASM1062, ASM1806, RTL8125B x2,
+Etron xHCI) use coherent DMA ops, as under QNAP's firmware.
+---
+ arch/arm64/boot/dts/amazon/qnap-ts932px.dts | 14 +++++---
+ drivers/pci/controller/dwc/pcie-al.c        | 39 +++++++++++++++++++++
+ 2 files changed, 48 insertions(+), 5 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/amazon/qnap-ts932px.dts b/arch/arm64/boot/dts/amazon/qnap-ts932px.dts
+index 5823c1c81..c16a5a63f 100644
+--- a/arch/arm64/boot/dts/amazon/qnap-ts932px.dts
++++ b/arch/arm64/boot/dts/amazon/qnap-ts932px.dts
+@@ -309,14 +309,17 @@ i2c_sfp_b: i2c@1 {
+  * and the Etron xHCI (1b6f:7052) below it. Both ports are needed.
+  * Linux numbers the domains in probe order, not as QTS does.
+  *
+- * The vendor DT marks every PCIe host dma-coherent, but it also has an
+- * "al-ccu" node with io_coherency = <1> that QNAP's kernel uses to turn I/O
+- * coherency on. Mainline has no such driver, so coherency may be off here:
+- * the PCIe hosts stay non-coherent (always safe, slower) until that is
+- * checked.
++ * The vendor DT marks every PCIe host dma-coherent and QNAP's driver turns
++ * the port's AXI snoop on for it. Both external ports are run the same way
++ * here (pcie-al sets the snoop bits from dma-coherent): QNAP's firmware
++ * leaves them snooping across the kexec, and a non-coherent kernel against a
++ * snooping port is the mismatch that broke al_eth (0027) and was suspected
++ * for SATA (0030). Measured under 7.3 before this change: arctl/awctl =
++ * 0x0c0000bf on both ports (override + snoop).
+  */
+ &pcie_external0 {
+ 	status = "okay";
++	dma-coherent;
+ };
+ 
+ &{/soc} {
+@@ -342,6 +345,7 @@ pcie_external1: pcie@fb700000 {
+ 		interrupt-map = <0x0000 0 0 1 &gic GIC_SPI 42 IRQ_TYPE_LEVEL_HIGH>;
+ 		ranges = <0x02000000 0x0 0xc8010000 0x0 0xc8010000 0x0 0x07ff0000>;
+ 		msi-parent = <&msix>;
++		dma-coherent;
+ 	};
+ 
+ 	/*
+diff --git a/drivers/pci/controller/dwc/pcie-al.c b/drivers/pci/controller/dwc/pcie-al.c
+index c0d12cc60..da818979b 100644
+--- a/drivers/pci/controller/dwc/pcie-al.c
++++ b/drivers/pci/controller/dwc/pcie-al.c
+@@ -88,6 +88,7 @@ const struct pci_ecam_ops al_pcie_ops = {
+ 
+ #ifdef CONFIG_PCIE_AL
+ 
++#include <linux/of_address.h>
+ #include <linux/of_pci.h>
+ #include "pcie-designware.h"
+ 
+@@ -117,6 +118,12 @@ const struct pci_ecam_ops al_pcie_ops = {
+ #define CFG_CONTROL_SUBBUS_MASK		GENMASK(15, 8)
+ #define CFG_CONTROL_SEC_BUS_MASK	GENMASK(23, 16)
+ 
++/* AXI master read/write control (Alpine HAL: axi.ctrl.master_arctl/awctl) */
++#define AXI_CTRL_MASTER_ARCTL		0x14
++#define AXI_CTRL_MASTER_AWCTL		0x18
++#define AXI_CTRL_MASTER_OVR_SNOOP	BIT(26)
++#define AXI_CTRL_MASTER_SNOOP		BIT(27)
++
+ struct al_pcie_reg_offsets {
+ 	unsigned int ob_ctrl;
+ };
+@@ -299,6 +306,36 @@ static int al_pcie_config_prepare(struct al_pcie *pcie)
+ 	return 0;
+ }
+ 
++/*
++ * Make the port's snoop setting match the DT, as the vendor driver does
++ * (al_pcie_port_snoop_config()): a dma-coherent host snoops every inbound
++ * read and write, otherwise snooping is forced off. The port is not reset
++ * when the kernel is kexec'd from QNAP's firmware, which leaves snooping on,
++ * so a non-coherent kernel would otherwise run against a snooping port
++ * (suspected on the TS-932PX when the bay-5 ASM1062 once stopped answering
++ * after reporting a received target abort).
++ */
++static void al_pcie_snoop_config(struct al_pcie *pcie)
++{
++	u32 want = AXI_CTRL_MASTER_OVR_SNOOP;
++	u32 mask = AXI_CTRL_MASTER_OVR_SNOOP | AXI_CTRL_MASTER_SNOOP;
++	u32 ar, aw;
++
++	if (of_dma_is_coherent(pcie->dev->of_node))
++		want |= AXI_CTRL_MASTER_SNOOP;
++
++	ar = al_pcie_controller_readl(pcie, AXI_BASE_OFFSET + AXI_CTRL_MASTER_ARCTL);
++	aw = al_pcie_controller_readl(pcie, AXI_BASE_OFFSET + AXI_CTRL_MASTER_AWCTL);
++	al_pcie_controller_writel(pcie, AXI_BASE_OFFSET + AXI_CTRL_MASTER_ARCTL,
++				  (ar & ~mask) | want);
++	al_pcie_controller_writel(pcie, AXI_BASE_OFFSET + AXI_CTRL_MASTER_AWCTL,
++				  (aw & ~mask) | want);
++	dev_info(pcie->dev, "AXI master snoop %s (arctl %#x -> %#x, awctl %#x -> %#x)\n",
++		 (want & AXI_CTRL_MASTER_SNOOP) ? "on (dma-coherent)" : "off",
++		 ar, al_pcie_controller_readl(pcie, AXI_BASE_OFFSET + AXI_CTRL_MASTER_ARCTL),
++		 aw, al_pcie_controller_readl(pcie, AXI_BASE_OFFSET + AXI_CTRL_MASTER_AWCTL));
++}
++
+ static int al_pcie_host_init(struct dw_pcie_rp *pp)
+ {
+ 	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
+@@ -321,6 +358,8 @@ static int al_pcie_host_init(struct dw_pcie_rp *pp)
+ 	if (rc)
+ 		return rc;
+ 
++	al_pcie_snoop_config(pcie);
++
+ 	return 0;
+ }
+ 
+-- 
+2.47.3
+

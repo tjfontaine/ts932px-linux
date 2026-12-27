@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""ts-io-bench-report: compare ts-io-bench result directories (copied off the box).
+
+  ts-io-bench-report <dirA> <dirB>    e.g. out-qts out-m4
+
+Per test (the rep prefix r<N>- stripped): median and spread (min-max) over the reps of MB/s and
+IOPS (summed over the jobs in the run), and CPU during the run from /proc/stat: busiest core's
+sys+irq+softirq %, and the total over all cores. Prints a Markdown table, B relative to A.
+"""
+import json, os, re, statistics, sys
+
+
+def cpu(d, name):
+    def read(p):
+        out = {}
+        for l in open(p):
+            if re.match(r'cpu\d', l):
+                f = l.split()
+                out[f[0]] = [int(x) for x in f[1:8]]
+        return out
+    try:
+        a, b = read(os.path.join(d, name + '.stat0')), read(os.path.join(d, name + '.stat1'))
+    except OSError:
+        return None, None
+    worst, tot_busy, tot_all = 0.0, 0, 0
+    for c in a:
+        dl = [y - x for x, y in zip(a[c], b[c])]
+        allt = sum(dl) or 1
+        sys_irq = dl[2] + dl[5] + dl[6]
+        worst = max(worst, 100.0 * sys_irq / allt)
+        tot_busy += allt - dl[3] - dl[4]
+        tot_all += allt
+    return worst, 100.0 * tot_busy / (tot_all or 1)
+
+
+def portmap(d):
+    """sdX -> ataN from the info file: disk letters differ between QTS and 7.3, ports do not."""
+    m = {}
+    try:
+        for l in open(os.path.join(d, 'info')):
+            r = re.match(r'/dev/(sd[a-z]+) .*?(ata\d+)', l)
+            if r:
+                m[r.group(1)] = r.group(2)
+    except OSError:
+        pass
+    return m
+
+
+def load(d):
+    res = {}
+    pm = portmap(d)
+    for f in sorted(os.listdir(d)):
+        m = re.match(r'r(\d+)-(.*)\.json$', f)
+        if not m:
+            continue
+        try:
+            j = json.load(open(os.path.join(d, f)))
+        except ValueError:
+            continue
+        bw = iops = 0.0
+        for job in j.get('jobs', []):
+            for k in ('read', 'write'):
+                bw += job[k]['bw_bytes'] / 1e6
+                iops += job[k]['iops']
+        w, t = cpu(d, f[:-5])
+        name = re.sub(r'(?<=hdd-)(sd[a-z]+)', lambda x: pm.get(x.group(1), x.group(1)), m.group(2))
+        res.setdefault(name, []).append((bw, iops, w, t))
+    return res
+
+
+def fmt(v):
+    med = statistics.median(v)
+    return f"{med:,.0f} ({min(v):,.0f}-{max(v):,.0f})" if med >= 10 else f"{med:.1f} ({min(v):.1f}-{max(v):.1f})"
+
+
+def main():
+    if len(sys.argv) != 3:
+        print(__doc__)
+        sys.exit(2)
+    A, B = load(sys.argv[1]), load(sys.argv[2])
+    na, nb = os.path.basename(sys.argv[1].rstrip('/')), os.path.basename(sys.argv[2].rstrip('/'))
+    print(f"| test | {na} MB/s | {nb} MB/s | {na} IOPS | {nb} IOPS | B/A | CPU busiest core sys+irq % A / B | CPU total % A / B |")
+    print("| --- | --- | --- | --- | --- | --- | --- | --- |")
+    for t in sorted(set(A) | set(B)):
+        a, b = A.get(t, []), B.get(t, [])
+        def col(x, i):
+            return fmt([r[i] for r in x]) if x else '-'
+        ratio = '-'
+        if a and b:
+            key = 1 if '4k' in t else 0
+            ma, mb = statistics.median(r[key] for r in a), statistics.median(r[key] for r in b)
+            ratio = f"{mb / ma:.2f}" if ma else '-'
+        def c(x, i):
+            v = [r[i] for r in x if r[i] is not None]
+            return f"{statistics.median(v):.0f}" if v else '-'
+        print(f"| {t} | {col(a, 0)} | {col(b, 0)} | {col(a, 1)} | {col(b, 1)} | {ratio} | {c(a, 2)} / {c(b, 2)} | {c(a, 3)} / {c(b, 3)} |")
+
+
+if __name__ == '__main__':
+    main()

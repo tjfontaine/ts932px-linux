@@ -1,0 +1,40 @@
+From 1ec1649574882380048ce75b298477e919fc014c Mon Sep 17 00:00:00 2001
+From: Timothy J Fontaine <tjfontaine@atxconsulting.com>
+Date: Mon, 7 Dec 2026 21:58:20 -0800
+Subject: [PATCH 18/20] net: al_eth: adaptive interrupt moderation off by
+ default on Alpine, as QNAP
+
+QNAP's (and Annapurna Labs') al_eth.c sets
+AL_ETH_DEFAULT_ADAPTIVE_INT_MODERATION to AL_FALSE under
+CONFIG_ARCH_ALPINE; al_eth-standalone hard-codes AL_TRUE. Follow the
+vendor driver that QTS runs. al_eth.adaptive_int_moderation=1 turns it
+back on.
+
+Signed-off-by: Timothy J Fontaine <tjfontaine@atxconsulting.com>
+---
+ drivers/net/ethernet/amazon/al_eth/al_eth_main.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/drivers/net/ethernet/amazon/al_eth/al_eth_main.c b/drivers/net/ethernet/amazon/al_eth/al_eth_main.c
+index c0e900d7e..d724ca88e 100644
+--- a/drivers/net/ethernet/amazon/al_eth/al_eth_main.c
++++ b/drivers/net/ethernet/amazon/al_eth/al_eth_main.c
+@@ -254,7 +254,15 @@ MODULE_DEVICE_TABLE(pci, al_eth_pci_tbl);
+ 	AL_ETH_INTR_MODERATION_RESOLUTION_NSECS(sb_clk_freq)))
+ 
+ /** Enable (AL_TRUE) / disable (AL_FALSE) interrupt moderation */
++/*
++ * QNAP's (and Annapurna's) driver turns adaptive moderation off on the SoC
++ * (CONFIG_ARCH_ALPINE); al_eth-standalone had it on. Match QTS.
++ */
++#ifdef CONFIG_ARCH_ALPINE
++#define AL_ETH_DEFAULT_ADAPTIVE_INT_MODERATION	AL_FALSE
++#else
+ #define AL_ETH_DEFAULT_ADAPTIVE_INT_MODERATION	AL_TRUE
++#endif
+ 
+ static int adaptive_int_moderation = AL_ETH_DEFAULT_ADAPTIVE_INT_MODERATION;
+ module_param(adaptive_int_moderation, int, 0);
+-- 
+2.47.3
+

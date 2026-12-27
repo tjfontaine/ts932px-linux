@@ -1,0 +1,45 @@
+From a7390f8070d2459dbb789d857edcd0d1007ec352 Mon Sep 17 00:00:00 2001
+From: House Agent <house-agent@localhost>
+Date: Wed, 9 Dec 2026 02:53:30 -0800
+Subject: [PATCH] arm64: fpsimd: export kernel_neon_begin/end without the
+ GPL-only tag
+
+OpenZFS (CDDL) runs its arm64 SIMD code (fletcher_4 and raidz parity in
+NEON, SHA-256 with the ARMv8 crypto extensions, BLAKE3 in NEON) only when
+its configure probe can link kernel_neon_begin() and kernel_neon_end()
+from a module with its license; otherwise kfpu_allowed() is 0 and it falls
+back to scalar C (raidz2 gen_pq ~100 MB/s per core on the TS-932PX).
+Export the two functions to all modules. Nothing else is needed: the
+probe (kernel-fpu.m4, kernel_neon_state_license for Linux >= 7.0) links
+only these two, and the feature checks read the ID registers directly.
+
+Local build only (TS-932PX image); not for upstream, not distributed.
+---
+ arch/arm64/kernel/fpsimd.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/kernel/fpsimd.c b/arch/arm64/kernel/fpsimd.c
+index e7f1682a3..83f5e6551 100644
+--- a/arch/arm64/kernel/fpsimd.c
++++ b/arch/arm64/kernel/fpsimd.c
+@@ -1939,7 +1939,7 @@ void kernel_neon_begin(struct user_fpsimd_state *state)
+ 
+ 	put_cpu_fpsimd_context();
+ }
+-EXPORT_SYMBOL_GPL(kernel_neon_begin);
++EXPORT_SYMBOL(kernel_neon_begin);
+ 
+ /*
+  * kernel_neon_end(): give the CPU FPSIMD registers back to the current task
+@@ -1974,7 +1974,7 @@ void kernel_neon_end(struct user_fpsimd_state *state)
+ 		current->thread.kernel_fpsimd_state = NULL;
+ 	}
+ }
+-EXPORT_SYMBOL_GPL(kernel_neon_end);
++EXPORT_SYMBOL(kernel_neon_end);
+ 
+ #ifdef CONFIG_EFI
+ 
+-- 
+2.47.3
+

@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# ts-install <image-dir>: first install of the A/B system on the NAS SSD, run from the build host while the
+# box is in our initramfs (after a ts-attempt with a stage dir). Copies root.erofs into the box's RAM,
+# loop-mounts it at /run/inst and runs the image's own ts-install there (see
+# image/rootfs/usr/local/sbin/ts-install for the layout and its guards). Copies the GPT backup back.
+#   ts-push <image-dir> [tries]: write an image to the inactive slot of a box running a slot (ts-update).
+#   tries defaults to 2 (one NIC flake must not reject a good update; decided 2026-12-08).
+#   ts-reinstall <image-dir> <a|b> [tries]: rewrite a slot of a box that is in the initramfs (e.g. the
+#   recovery uImage after both slots failed) with initramfs/ts-reinstall; FORCE=1 to overwrite the
+#   good slot. The box's address: NAS=169.254.100.100 over a direct cable in recovery mode.
+set -euo pipefail
+[ -n "${NAS:-}" ] || { [ -r /var/lib/house-agent/qnap/hosts.env ] && . /var/lib/house-agent/qnap/hosts.env; }   # not in git
+NAS=${NAS:?set NAS}       # NAS=127.0.0.1 PORT=2222 for the qemu rig
+PORT=${PORT:-22}
+O="-o Port=$PORT -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5"
+D=${1:?image dir (holds root.erofs and SHA256SUMS)}
+SUM=$(cut -d' ' -f1 "$D/SHA256SUMS")
+# Host-key checking is off (the box's keys change between QTS, the initramfs and slots), so check
+# that what answers is our TS-932PX kernel before writing anything (review finding 11).
+whoami_box() {
+  w=$(ssh $O root@$NAS 'echo "$(uname -r)|$(tr -d "\0" < /proc/device-tree/model 2>/dev/null)"') || { echo "no answer from $NAS" >&2; exit 1; }
+  case ${w%%|*} in *-qnap-ts932px|*-qnap-ts932px+) ;; *) echo "$NAS runs ${w%%|*}, not our kernel; not writing" >&2; exit 1 ;; esac
+  case $NAS in 127.0.0.1) ;; *) case ${w#*|} in *TS-932PX*) ;; *) echo "$NAS is a '${w#*|}', not the TS-932PX; not writing" >&2; exit 1 ;; esac ;; esac
+}
+whoami_box
+case $(basename "$0") in
+  ts-install)
+    ssh $O root@$NAS '[ ! -s /run/ts-slot ]' || { echo "the box runs a slot already; use ts-push" >&2; exit 1; }
+    ssh $O root@$NAS "cat > /run/img.erofs" < "$D/root.erofs"
+    # 1. GPT backup only, copied off the box before anything is written (review finding 12)
+    ssh $O root@$NAS "set -e; touch /run/keep; mkdir -p /run/inst; grep -q /run/inst /proc/mounts || mount -t erofs -o ro,loop /run/img.erofs /run/inst; GPT_ONLY=1 sh /run/inst/usr/local/sbin/ts-install /run/img.erofs $SUM"
+    mkdir -p /var/lib/house-agent/qnap
+    G=/var/lib/house-agent/qnap/gpt-sde-before-ts-install-$(date +%Y%m%dT%H%M%S).bin
+    ssh $O root@$NAS "cat /run/gpt-before.bin" > "$G" && [ -s "$G" ] || { echo "could not copy the GPT backup off the box: not installing" >&2; exit 1; }
+    echo "GPT backup: $G"
+    # 2. The install
+    ssh $O root@$NAS "sh /run/inst/usr/local/sbin/ts-install /run/img.erofs $SUM"
+    ssh $O root@$NAS "cat /run/gpt-before.bin" > "$D/gpt-at-install.bin" && echo "GPT as found by this run: $D/gpt-at-install.bin"
+    ;;
+  ts-push)
+    ssh $O root@$NAS '[ -s /run/ts-slot ]' || { echo "the box does not run a slot" >&2; exit 1; }
+    ssh $O root@$NAS "cat > /tmp/img.erofs" < "$D/root.erofs"
+    rc=0; ssh $O root@$NAS "touch /run/keep; ts-update /tmp/img.erofs $SUM ${2:-2}; rc=\$?; rm -f /tmp/img.erofs; exit \$rc" || rc=$?
+    # read the record back whatever happened (review finding 5: the exit status was rm's)
+    echo "--- slot record on the box:"; ssh $O root@$NAS 'ts-boot-record show' || true
+    [ $rc = 0 ] || { echo "ts-update failed (rc $rc): the update was NOT put on trial" >&2; exit $rc; }
+    # The full-DWARF vmlinux for drgn/gdb/crash on the box, keyed by image version (newest 3 kept).
+    if [ -s "$D/vmlinux.xz" ]; then
+      V=$(basename "$(cd "$D" && pwd)")
+      ssh $O root@$NAS "mkdir -p /run/ts/state/debug && cat > /run/ts/state/debug/vmlinux-$V.xz.tmp && mv /run/ts/state/debug/vmlinux-$V.xz.tmp /run/ts/state/debug/vmlinux-$V.xz && cd /run/ts/state/debug && ls -t vmlinux-*.xz | tail -n +4 | xargs -r rm -f" < "$D/vmlinux.xz" &&
+        echo "vmlinux for $V on ts-state:/debug/"
+    fi
+    ;;
+  ts-reinstall)
+    SLOT=${2:?slot a or b}
+    ssh $O root@$NAS '[ ! -s /run/ts-slot ]' || { echo "the box runs a slot; use ts-push" >&2; exit 1; }
+    ssh $O root@$NAS "cat > /run/img.erofs" < "$D/root.erofs"
+    ssh $O root@$NAS "touch /run/keep; FORCE=${FORCE:-0} ts-reinstall /run/img.erofs $SUM $SLOT ${3:-2}; rc=\$?; rm -f /run/img.erofs; exit \$rc"
+    ;;
+esac

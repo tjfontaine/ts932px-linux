@@ -1,0 +1,7 @@
+#!/bin/sh
+# ts-smartd-event: smartd's warning hook (-M exec). Logs to ts-state and the kernel log; alerting is
+# done from the metrics (ts-nas-metrics smart), so this only leaves evidence.
+msg="smartd: ${SMARTD_DEVICE:-?} ${SMARTD_FAILTYPE:-?}: ${SMARTD_MESSAGE:-}"
+echo "$(date -u +%FT%TZ) $msg" >> /var/log/smartd-events.log
+echo "$msg" > /dev/kmsg 2>/dev/null
+exit 0

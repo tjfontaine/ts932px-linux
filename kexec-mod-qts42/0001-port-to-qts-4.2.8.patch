@@ -1,0 +1,805 @@
+From 9ffa15f47d262a0492114486d41e33788321d029 Mon Sep 17 00:00:00 2001
+From: Timothy J Fontaine <tjfontaine@atxconsulting.com>
+Date: Mon, 7 Dec 2026 20:09:58 -0800
+Subject: [PATCH] Port to QNAP QTS arm64 4.2.8 (no hotplug, 64K pages)
+
+---
+ kernel/Kbuild                            |  3 +-
+ kernel/arch/arm64/Kbuild                 |  5 +-
+ kernel/arch/arm64/hyp-shim.S             | 30 +++------
+ kernel/arch/arm64/idmap.c                | 56 +++++++++++++----
+ kernel/arch/arm64/idmap.h                |  3 +-
+ kernel/arch/arm64/machine_kexec.c        | 22 +++++--
+ kernel/arch/arm64/machine_kexec_compat.c | 18 ++++++
+ kernel/arch/arm64/machine_kexec_compat.h |  1 +
+ kernel/arch/arm64/machine_kexec_drv.c    | 10 +++
+ kernel/arch/arm64/park_cpus.c            | 78 ++++++++++++++++++++++++
+ kernel/arch/arm64/park_cpus.h            |  4 ++
+ kernel/arch/arm64/watchdog.c             | 68 +++++++++++++++++++++
+ kernel/arch/arm64/watchdog.h             |  6 ++
+ kernel/compat/asm/daifflags.h            |  7 +++
+ kernel/compat/asm/kexec.h                | 12 ++++
+ kernel/compat/linux/crash_core.h         |  1 +
+ kernel/compat/linux/frame.h              |  1 +
+ kernel/compat/qts42.h                    | 59 ++++++++++++++++++
+ kernel/kexec_compat.c                    | 13 +++-
+ kernel/kexec_drv.c                       | 38 ++++++++++++
+ user/redir.c                             |  8 ++-
+ 21 files changed, 400 insertions(+), 43 deletions(-)
+ create mode 100644 kernel/arch/arm64/park_cpus.c
+ create mode 100644 kernel/arch/arm64/park_cpus.h
+ create mode 100644 kernel/arch/arm64/watchdog.c
+ create mode 100644 kernel/arch/arm64/watchdog.h
+ create mode 100644 kernel/compat/asm/daifflags.h
+ create mode 100644 kernel/compat/asm/kexec.h
+ create mode 100644 kernel/compat/linux/crash_core.h
+ create mode 100644 kernel/compat/linux/frame.h
+ create mode 100644 kernel/compat/qts42.h
+
+diff --git a/kernel/Kbuild b/kernel/Kbuild
+index 34ec319..16a8a08 100644
+--- a/kernel/Kbuild
++++ b/kernel/Kbuild
+@@ -12,4 +12,5 @@ obj-m := kexec_mod.o
+ obj-m += arch/$(ARCH)/
+ kexec_mod-y := kexec_drv.o kexec_compat.o kexec.o kexec_core.o
+ 
+-ccflags-y := -I$(src)/ -fno-unwind-tables -fno-asynchronous-unwind-tables
++ccflags-y := -I$(src)/compat -include $(src)/compat/qts42.h -I$(src)/ -fno-unwind-tables -fno-asynchronous-unwind-tables
++asflags-y := -I$(src)/compat -include $(src)/compat/qts42.h
+diff --git a/kernel/arch/arm64/Kbuild b/kernel/arch/arm64/Kbuild
+index 2d9ac86..5fe35e2 100644
+--- a/kernel/arch/arm64/Kbuild
++++ b/kernel/arch/arm64/Kbuild
+@@ -11,6 +11,7 @@
+ obj-m += kexec_mod_$(ARCH).o
+ kexec_mod_$(ARCH)-y := machine_kexec_drv.o machine_kexec_compat.o
+ kexec_mod_$(ARCH)-y += idmap.o cpu-reset.o hyp-shim.o
+-kexec_mod_$(ARCH)-y += machine_kexec.o relocate_kernel.o
++kexec_mod_$(ARCH)-y += machine_kexec.o relocate_kernel.o park_cpus.o watchdog.o
+ 
+-ccflags-y := -I$(src)/ -fno-unwind-tables -fno-asynchronous-unwind-tables
+\ No newline at end of file
++ccflags-y := -I$(src)/../../compat -include $(src)/../../compat/qts42.h -I$(src)/ -fno-unwind-tables -fno-asynchronous-unwind-tables
++asflags-y := -I$(src)/../../compat -include $(src)/../../compat/qts42.h
+diff --git a/kernel/arch/arm64/hyp-shim.S b/kernel/arch/arm64/hyp-shim.S
+index f0e307d..5d03298 100644
+--- a/kernel/arch/arm64/hyp-shim.S
++++ b/kernel/arch/arm64/hyp-shim.S
+@@ -58,31 +58,21 @@ ENDPROC(__hyp_shim_vectors)
+ el1_sync_shim:
+ 	mrs	x30, esr_el2
+ 	lsr	x30, x30, #ESR_ELx_EC_SHIFT
+-
+ 	cmp	x30, #ESR_ELx_EC_HVC64
+-	b.ne	2f				// Not an HVC trap
+-
+-	cbz	x0, 1f
+-	msr	vbar_el2, x0			// Set vbar_el2
+-	b	2f
+-
+-1:	mrs	x0, vbar_el2			// Return vbar_el2
+-
+-2:	cmp	x0, #HVC_SOFT_RESTART
+-	b.ne	3f
+-	mov	x0, x2
++	b.ne	9f				// Not an HVC trap
++	cmp	x0, #HVC_SOFT_RESTART
++	b.eq	3f
++	cbz	x0, 1f				// 4.2 hyp-stub ABI: x0 == 0 reads vbar_el2
++	msr	vbar_el2, x0			// otherwise x0 is the new vector base
++	b	9f
++1:	mrs	x0, vbar_el2
++	b	9f
++	/* Soft restart at EL2 (MMU and caches already off at EL1): x1 = entry, x2-x4 = args */
++3:	mov	x0, x2
+ 	mov	x2, x4
+ 	mov	x4, x1
+ 	mov	x1, x3
+ 	br	x4				// no return
+-
+-	/* Someone called kvm_call_hyp() against the hyp-stub... */
+-#if LINUX_VERSION_CODE < KERNEL_VERSION(4,12,0)
+-3:	mov	x0, #ARM_EXCEPTION_HYP_GONE
+-#else
+-3:	ldr	x0, =HVC_STUB_ERR
+-#endif
+-
+ 9:	eret
+ ENDPROC(el1_sync_shim)
+ 
+diff --git a/kernel/arch/arm64/idmap.c b/kernel/arch/arm64/idmap.c
+index c644914..4e93b7a 100644
+--- a/kernel/arch/arm64/idmap.c
++++ b/kernel/arch/arm64/idmap.c
+@@ -15,6 +15,8 @@
+ #include <asm/pgtable.h>
+ #include <asm/mmu_context.h>
+ 
++#include <linux/gfp.h>
++#include <linux/mm.h>
+ #include "idmap.h"
+ 
+ #ifdef CONFIG_ARM64_64K_PAGES
+@@ -47,26 +49,43 @@
+ #define MM_MMUFLAGS	PMD_ATTRINDX(MT_NORMAL) | PMD_FLAGS
+ #endif
+ 
+-pgd_t kexec_idmap_pg_dir[PTRS_PER_PGD] __attribute__ ((aligned (4096)));
+-pte_t kexec_idmap_pt[2 * PTRS_PER_PTE] __attribute__ ((aligned (4096)));
++/*
++ * The tables must be physically contiguous and aligned to their own size
++ * (64 KB each with 64K pages), so take them from the page allocator rather
++ * than from module memory, which is only virtually contiguous.
++ */
++#define IDMAP_PGD_ORDER	get_order(PTRS_PER_PGD * sizeof(pgd_t))
++#define IDMAP_PT_ORDER	get_order(2 * PTRS_PER_PTE * sizeof(pte_t))
++static pgd_t *kexec_idmap_pg_dir;
++static pte_t *kexec_idmap_pt;
+ 
+ extern void __cpu_soft_restart(unsigned el2_switch,
+ 	unsigned long entry, unsigned long arg0, unsigned long arg1,
+ 	unsigned long arg2);
+ 
+-void kexec_idmap_setup(void)
++int kexec_idmap_setup(void)
+ {
+ 	int i;
+ 	unsigned long pa, pdx;
+-	pte_t *pmd, *next_pmd = kexec_idmap_pt;
+-	void *ptrs[4] = {kexec_idmap_pg_dir,
+-			 kexec_idmap_pt,
+-			 kexec_idmap_pt + PTRS_PER_PTE,
+-			 __cpu_soft_restart};
++	pte_t *pmd, *next_pmd;
++	/* Only the soft-restart code runs through the idmap; the table walker uses physical addresses. */
++	void *ptrs[1] = {__cpu_soft_restart};
++
++	phys_addr_t start = kexec_pa_symbol(__cpu_soft_restart);
++	phys_addr_t end = kexec_pa_symbol((char *)__cpu_soft_restart + 0x80);
+ 
+-	/* Clear the idmap page table */
+-	memset(kexec_idmap_pg_dir, 0, sizeof(kexec_idmap_pg_dir));
+-	memset(kexec_idmap_pt, 0, sizeof(kexec_idmap_pt));
++	/* Only one page of __cpu_soft_restart is identity-mapped. */
++	if (!start || (start >> PAGE_SHIFT) != (end >> PAGE_SHIFT)) {
++		pr_err("__cpu_soft_restart crosses a page boundary; reload the module\n");
++		return -EAGAIN;
++	}
++	kexec_idmap_pg_dir = (pgd_t *)__get_free_pages(GFP_KERNEL | __GFP_ZERO, IDMAP_PGD_ORDER);
++	kexec_idmap_pt = (pte_t *)__get_free_pages(GFP_KERNEL | __GFP_ZERO, IDMAP_PT_ORDER);
++	if (!kexec_idmap_pg_dir || !kexec_idmap_pt) {
++		kexec_idmap_free();
++		return -ENOMEM;
++	}
++	next_pmd = kexec_idmap_pt;
+ 
+ 	for (i = 0; i < sizeof(ptrs) / sizeof(ptrs[0]); i++) {
+ 		pa = kexec_pa_symbol(ptrs[i]);
+@@ -84,6 +103,17 @@ void kexec_idmap_setup(void)
+ 
+ 		pmd[block_index(pa)] = __pte(block_align(pa) | MM_MMUFLAGS);
+ 	}
++	return 0;
++}
++
++void kexec_idmap_free(void)
++{
++	if (kexec_idmap_pg_dir)
++		free_pages((unsigned long)kexec_idmap_pg_dir, IDMAP_PGD_ORDER);
++	if (kexec_idmap_pt)
++		free_pages((unsigned long)kexec_idmap_pt, IDMAP_PT_ORDER);
++	kexec_idmap_pg_dir = NULL;
++	kexec_idmap_pt = NULL;
+ }
+ 
+ void kexec_idmap_install(void)
+@@ -110,6 +140,10 @@ phys_addr_t kexec_pa_symbol(void *ptr)
+ 	pte_t *ptep, pte;
+ 	struct page *page = NULL;
+ 
++	/* Linear-map addresses (page allocator) may sit in block mappings: translate directly. */
++	if (virt_addr_valid(ptr))
++		return __pa(ptr);
++
+ 	pgd = pgd_offset_k(va);
+ 	if (pgd_none(*pgd) || pgd_bad(*pgd)) {
+ 		return 0;
+diff --git a/kernel/arch/arm64/idmap.h b/kernel/arch/arm64/idmap.h
+index 48e4fc9..19f92d1 100644
+--- a/kernel/arch/arm64/idmap.h
++++ b/kernel/arch/arm64/idmap.h
+@@ -14,7 +14,8 @@
+ 
+ phys_addr_t kexec_pa_symbol(void *ptr);
+ 
+-void kexec_idmap_setup(void);
++int kexec_idmap_setup(void);
++void kexec_idmap_free(void);
+ 
+ void kexec_idmap_install(void);
+ 
+diff --git a/kernel/arch/arm64/machine_kexec.c b/kernel/arch/arm64/machine_kexec.c
+index b2f61dc..a256ad8 100644
+--- a/kernel/arch/arm64/machine_kexec.c
++++ b/kernel/arch/arm64/machine_kexec.c
+@@ -25,6 +25,9 @@
+ 
+ #include "../../kexec.h"
+ #include "cpu-reset.h"
++#include "park_cpus.h"
++#include "watchdog.h"
++extern int kexec_wdt_rearm;
+ 
+ /* Global variables for the arm64_relocate_new_kernel routine. */
+ extern const unsigned char arm64_relocate_new_kernel[];
+@@ -151,7 +154,11 @@ void machine_kexec(struct kimage *kimage)
+        void *reboot_code_buffer;
+        bool stuck_cpus = cpus_are_stuck_in_kernel();
+ 
+-       BUG_ON(stuck_cpus || (num_online_cpus() > 1));
++       /*
++	* QTS 4.2 has no CPU hotplug, so machine_shutdown() leaves the secondary
++	* CPUs running. Hand them back to the PSCI firmware instead.
++	*/
++       BUG_ON(stuck_cpus || kexec_park_secondary_cpus() != 0);
+ 
+        /*
+ 	* New cpus may have become stuck_in_kernel after we loaded the image.
+@@ -190,7 +197,7 @@ void machine_kexec(struct kimage *kimage)
+ 	* the offline CPUs. Therefore, we must use the __* variant here.
+ 	*/
+        __flush_icache_range((uintptr_t)reboot_code_buffer,
+-			    arm64_relocate_new_kernel_size);
++			    (uintptr_t)reboot_code_buffer + arm64_relocate_new_kernel_size);
+ 
+        /* Flush the kimage list and its buffers. */
+        kexec_list_flush(kimage);
+@@ -199,7 +206,14 @@ void machine_kexec(struct kimage *kimage)
+        if (kimage->head & IND_DONE)
+ 	       kexec_segment_flush(kimage);
+ 
+-       pr_info("Bye!\n");
++       pr_emerg("Bye! (CPUs parked; saving log to pstore)\n");
++       machine_kexec_compat_dump_log();
++       /*
++	* QTS's watchdog daemon is gone by now. Either stop the SP805, or (wdt_rearm)
++	* restart it at its longest timeout so a hang ends in a warm reset that keeps
++	* the ramoops logs.
++	*/
++       kexec_watchdog_stop(kexec_wdt_rearm);
+ 
+        local_daif_mask();
+ 
+@@ -212,7 +226,7 @@ void machine_kexec(struct kimage *kimage)
+ 	* relocation is complete.
+ 	*/
+ 
+-       cpu_soft_restart(reboot_code_buffer_phys, kimage->head, kimage->start, 0);
++       cpu_soft_restart(1, reboot_code_buffer_phys, kimage->head, kimage->start, 0);
+ 
+        BUG(); /* Should never get here. */
+ }
+diff --git a/kernel/arch/arm64/machine_kexec_compat.c b/kernel/arch/arm64/machine_kexec_compat.c
+index f0c749b..adf5817 100644
+--- a/kernel/arch/arm64/machine_kexec_compat.c
++++ b/kernel/arch/arm64/machine_kexec_compat.c
+@@ -19,12 +19,26 @@
+ #include <linux/slab.h>
+ #include <asm/uaccess.h>
+ #include <asm/virt.h>
++#include <linux/kmsg_dump.h>
+ 
+ /* These kernel symbols need to be dynamically resolved at runtime
+  * using kallsym due to them not being exposed to kernel modules */
+ static void (*cpu_do_switch_mm_ptr)(unsigned long, struct mm_struct *);
+ static void (*__flush_dcache_area_ptr)(void *, size_t);
+ static void (*__hyp_set_vectors_ptr)(phys_addr_t);
++static void (*kmsg_dump_ptr)(enum kmsg_dump_reason);
++
++/*
++ * Save this kernel's log to the pstore dmesg area right before the jump.
++ * ramoops keeps only oops/panic records, so dump as an oops; the new kernel's
++ * console overwrites the console area, but this record survives for the next
++ * boot to read. kmsg_dump is not exported on 4.2, hence kallsyms.
++ */
++void machine_kexec_compat_dump_log(void)
++{
++	if (kmsg_dump_ptr)
++		kmsg_dump_ptr(KMSG_DUMP_OOPS);
++}
+ 
+ void cpu_do_switch_mm(unsigned long pgd_phys, struct mm_struct *mm)
+ {
+@@ -146,6 +160,10 @@ int machine_kexec_compat_load(int detect_el2, int shim_hyp)
+ 	    || !(__flush_dcache_area_ptr = ksym("__flush_dcache_area")))
+ 		return -ENOENT;
+ 
++	kmsg_dump_ptr = ksym("kmsg_dump");
++	if (!kmsg_dump_ptr)
++		pr_warn("kmsg_dump not found: no pstore record before the jump\n");
++
+ 	/* Find __init_mm */
+ 	__init_mm();
+ 
+diff --git a/kernel/arch/arm64/machine_kexec_compat.h b/kernel/arch/arm64/machine_kexec_compat.h
+index 1f51a6d..981af27 100644
+--- a/kernel/arch/arm64/machine_kexec_compat.h
++++ b/kernel/arch/arm64/machine_kexec_compat.h
+@@ -31,5 +31,6 @@ void machine_kexec_compat_unload(void);
+  * conditionally shim the hypervisor vectors.
+  */
+ void machine_kexec_compat_prereset(void);
++void machine_kexec_compat_dump_log(void);
+ 
+ #endif /* LINUX_MACHINE_KEXEC_COMPAT_H */
+diff --git a/kernel/arch/arm64/machine_kexec_drv.c b/kernel/arch/arm64/machine_kexec_drv.c
+index ca1948c..7ed34d3 100644
+--- a/kernel/arch/arm64/machine_kexec_drv.c
++++ b/kernel/arch/arm64/machine_kexec_drv.c
+@@ -16,6 +16,7 @@
+ 
+ #include "machine_kexec_compat.h"
+ #include "idmap.h"
++#include "watchdog.h"
+ 
+ MODULE_LICENSE("GPL v2");
+ MODULE_AUTHOR("Fabian Mastenbroek <mail.fabianm@gmail.com>");
+@@ -27,6 +28,11 @@ module_param(detect_el2, int, 0);
+ MODULE_PARM_DESC(detect_el2,
+ 		 "Attempt to detect EL2 mode (default = 1)");
+ 
++int kexec_wdt_rearm = 0;
++module_param_named(wdt_rearm, kexec_wdt_rearm, int, 0644);
++MODULE_PARM_DESC(wdt_rearm,
++		 "Restart the SP805 at its longest timeout (~17 s) instead of stopping it before the jump (default = 0)");
++
+ static int shim_hyp = 0;
+ module_param(shim_hyp, int, 0);
+ MODULE_PARM_DESC(shim_hyp,
+@@ -43,6 +49,8 @@ kexecmod_arm64_init(void)
+ 		return err;
+ 	}
+ 
++	kexec_watchdog_map();
++
+ 	/* Build identity map for MMU */
+ 	kexec_idmap_setup();
+ 
+@@ -54,6 +62,8 @@ module_init(kexecmod_arm64_init)
+ static void __exit
+ kexecmod_arm64_exit(void)
+ {
++	kexec_idmap_free();
++	kexec_watchdog_unmap();
+ 	/* Unload compatibility layer */
+ 	machine_kexec_compat_unload();
+ }
+diff --git a/kernel/arch/arm64/park_cpus.c b/kernel/arch/arm64/park_cpus.c
+new file mode 100644
+index 0000000..f7588f0
+--- /dev/null
++++ b/kernel/arch/arm64/park_cpus.c
+@@ -0,0 +1,78 @@
++/*
++ * Park the secondary CPUs in the PSCI firmware before kexec, for kernels built
++ * without CONFIG_HOTPLUG_CPU (QNAP QTS 4.2.8 on Alpine v2). Each secondary
++ * records its MPIDR and calls PSCI CPU_OFF (SMC conduit) with interrupts
++ * masked; the boot CPU waits until AFFINITY_INFO reports every one OFF. The
++ * new kernel brings them back with PSCI CPU_ON as on a cold boot.
++ */
++#define pr_fmt(fmt) "kexec_mod_arm64: " fmt
++
++#include <linux/kernel.h>
++#include <linux/smp.h>
++#include <linux/cpumask.h>
++#include <linux/delay.h>
++#include <asm/cputype.h>
++#include "park_cpus.h"
++
++#define PSCI_FN_CPU_OFF			0x84000002UL
++#define PSCI_FN64_AFFINITY_INFO		0xc4000004UL
++#define PSCI_AFFINITY_OFF		1
++
++static u64 parked_mpidr[NR_CPUS];
++
++static unsigned long psci_smc(unsigned long fn, unsigned long a0, unsigned long a1, unsigned long a2)
++{
++	register unsigned long x0 asm("x0") = fn;
++	register unsigned long x1 asm("x1") = a0;
++	register unsigned long x2 asm("x2") = a1;
++	register unsigned long x3 asm("x3") = a2;
++
++	asm volatile("smc #0"
++		     : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3)
++		     :
++		     : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12",
++		       "x13", "x14", "x15", "x16", "x17", "memory");
++	return x0;
++}
++
++static void park_this_cpu(void *unused)
++{
++	local_irq_disable();
++	parked_mpidr[smp_processor_id()] = read_cpuid_mpidr() & MPIDR_HWID_BITMASK;
++	smp_wmb();
++	psci_smc(PSCI_FN_CPU_OFF, 0, 0, 0);
++	/* CPU_OFF only returns on failure: spin with interrupts off. */
++	for (;;)
++		asm volatile("wfi");
++}
++
++int kexec_park_secondary_cpus(void)
++{
++	int cpu, self = smp_processor_id();
++	unsigned int waited;
++
++	if (num_online_cpus() == 1)
++		return 0;
++
++	memset(parked_mpidr, 0xff, sizeof(parked_mpidr));
++	smp_call_function(park_this_cpu, NULL, 0);
++
++	for_each_online_cpu(cpu) {
++		if (cpu == self)
++			continue;
++		for (waited = 0; ; waited++) {
++			u64 mpidr = READ_ONCE(parked_mpidr[cpu]);
++
++			if (mpidr != ~0ULL &&
++			    psci_smc(PSCI_FN64_AFFINITY_INFO, mpidr, 0, 0) == PSCI_AFFINITY_OFF)
++				break;
++			if (waited >= 1000) {
++				pr_err("CPU%d did not power off\n", cpu);
++				return -ETIMEDOUT;
++			}
++			mdelay(1);
++		}
++		pr_info("CPU%d parked in PSCI firmware\n", cpu);
++	}
++	return 0;
++}
+diff --git a/kernel/arch/arm64/park_cpus.h b/kernel/arch/arm64/park_cpus.h
+new file mode 100644
+index 0000000..3096221
+--- /dev/null
++++ b/kernel/arch/arm64/park_cpus.h
+@@ -0,0 +1,4 @@
++#ifndef KEXEC_PARK_CPUS_H
++#define KEXEC_PARK_CPUS_H
++int kexec_park_secondary_cpus(void);
++#endif
+diff --git a/kernel/arch/arm64/watchdog.c b/kernel/arch/arm64/watchdog.c
+new file mode 100644
+index 0000000..c03361d
+--- /dev/null
++++ b/kernel/arch/arm64/watchdog.c
+@@ -0,0 +1,68 @@
++/*
++ * Disarm the ARM SP805 watchdogs before jumping. On QTS, qWatchdogd feeds
++ * /dev/watchdog and is killed at the end of rcK, leaving the SP805 counting;
++ * without this it would reset the board while the new kernel boots.
++ */
++#define pr_fmt(fmt) "kexec_mod_arm64: " fmt
++
++#include <linux/io.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++
++#define SP805_LOAD	0x000
++#define SP805_CONTROL	0x008
++#define SP805_INTCLR	0x00c
++#define SP805_INTEN	0x1
++#define SP805_RESEN	0x2
++#define SP805_LOCK	0xc00
++#define SP805_UNLOCK	0x1acce551
++#define MAX_WDT		4
++
++static void __iomem *wdt_base[MAX_WDT];
++static int wdt_count;
++
++void kexec_watchdog_map(void)
++{
++	struct device_node *np = NULL;
++
++	while (wdt_count < MAX_WDT &&
++	       (np = of_find_compatible_node(np, NULL, "arm,sp805")) != NULL) {
++		if (!of_device_is_available(np))
++			continue;
++		wdt_base[wdt_count] = of_iomap(np, 0);
++		if (wdt_base[wdt_count]) {
++			pr_info("will disarm SP805 watchdog %s before the jump\n", np->full_name);
++			wdt_count++;
++		}
++	}
++}
++
++void kexec_watchdog_unmap(void)
++{
++	while (wdt_count > 0)
++		iounmap(wdt_base[--wdt_count]);
++}
++
++/*
++ * rearm == 0: stop the watchdog. rearm != 0: restart it with the longest
++ * timeout (load 0xffffffff: interrupt after one period, reset after the
++ * second; about 17 s at the 500 MHz apb_pclk on Alpine v2). A hung new kernel
++ * then gets a warm reset, which keeps RAM and so the ramoops logs, and the box
++ * comes back on its normal boot path without anyone pulling power.
++ */
++void kexec_watchdog_stop(int rearm)
++{
++	int i;
++
++	for (i = 0; i < wdt_count; i++) {
++		writel_relaxed(SP805_UNLOCK, wdt_base[i] + SP805_LOCK);
++		writel_relaxed(0, wdt_base[i] + SP805_CONTROL);
++		if (rearm) {
++			writel_relaxed(0xffffffff, wdt_base[i] + SP805_LOAD);
++			writel_relaxed(1, wdt_base[i] + SP805_INTCLR);
++			writel_relaxed(SP805_INTEN | SP805_RESEN, wdt_base[i] + SP805_CONTROL);
++		}
++		writel_relaxed(0, wdt_base[i] + SP805_LOCK);	/* re-lock */
++	}
++	wmb();
++}
+diff --git a/kernel/arch/arm64/watchdog.h b/kernel/arch/arm64/watchdog.h
+new file mode 100644
+index 0000000..204b3df
+--- /dev/null
++++ b/kernel/arch/arm64/watchdog.h
+@@ -0,0 +1,6 @@
++#ifndef KEXEC_WATCHDOG_H
++#define KEXEC_WATCHDOG_H
++void kexec_watchdog_map(void);
++void kexec_watchdog_unmap(void);
++void kexec_watchdog_stop(int rearm);
++#endif
+diff --git a/kernel/compat/asm/daifflags.h b/kernel/compat/asm/daifflags.h
+new file mode 100644
+index 0000000..748fefd
+--- /dev/null
++++ b/kernel/compat/asm/daifflags.h
+@@ -0,0 +1,7 @@
++#ifndef KEXEC_MOD_DAIFFLAGS_H
++#define KEXEC_MOD_DAIFFLAGS_H
++static inline void local_daif_mask(void)
++{
++	asm volatile("msr daifset, #0xf" : : : "memory");
++}
++#endif
+diff --git a/kernel/compat/asm/kexec.h b/kernel/compat/asm/kexec.h
+new file mode 100644
+index 0000000..eee5b0d
+--- /dev/null
++++ b/kernel/compat/asm/kexec.h
+@@ -0,0 +1,12 @@
++/* arm64 asm/kexec.h equivalent (from Linux 4.19) for a kernel built without kexec. */
++#ifndef KEXEC_MOD_ASM_KEXEC_H
++#define KEXEC_MOD_ASM_KEXEC_H
++#define KEXEC_SOURCE_MEMORY_LIMIT	(-1UL)
++#define KEXEC_DESTINATION_MEMORY_LIMIT	(-1UL)
++#define KEXEC_CONTROL_MEMORY_LIMIT	(-1UL)
++#define KEXEC_CONTROL_PAGE_SIZE	4096
++#define KEXEC_ARCH (183 << 16)	/* KEXEC_ARCH_AARCH64 */
++#ifndef __ASSEMBLY__
++static inline void crash_setup_regs(struct pt_regs *newregs, struct pt_regs *oldregs) {}
++#endif
++#endif
+diff --git a/kernel/compat/linux/crash_core.h b/kernel/compat/linux/crash_core.h
+new file mode 100644
+index 0000000..a4d10fe
+--- /dev/null
++++ b/kernel/compat/linux/crash_core.h
+@@ -0,0 +1 @@
++/* empty: not in 4.2 */
+diff --git a/kernel/compat/linux/frame.h b/kernel/compat/linux/frame.h
+new file mode 100644
+index 0000000..a4d10fe
+--- /dev/null
++++ b/kernel/compat/linux/frame.h
+@@ -0,0 +1 @@
++/* empty: not in 4.2 */
+diff --git a/kernel/compat/qts42.h b/kernel/compat/qts42.h
+new file mode 100644
+index 0000000..0e05c5a
+--- /dev/null
++++ b/kernel/compat/qts42.h
+@@ -0,0 +1,59 @@
++/* Compatibility shims for building kexec-mod against the QNAP QTS arm64 4.2.8 kernel. */
++#ifndef KEXEC_MOD_QTS42_H
++#define KEXEC_MOD_QTS42_H
++
++#include <linux/const.h>
++
++/* SCTLR_ELx bits cleared before turning the MMU off (M, A, C, SA, I). */
++#ifndef SCTLR_ELx_FLAGS
++#define SCTLR_ELx_FLAGS 0x100f
++#endif
++
++/* Private function id for the soft-restart HVC into our shim. Not 2 KB aligned, so the 4.2
++ * hyp-stub convention (x0 = new vector base, 0 = read it) can never mean it. Fits a cmp imm12. */
++#define HVC_SOFT_RESTART 0xf01
++#define ARM_EXCEPTION_HYP_GONE 0x3
++
++#ifdef __ASSEMBLY__
++#include <asm/page.h>
++	/* raw_dcache_line_size: minimum D-cache line size from CTR_EL0 */
++	.macro	raw_dcache_line_size, reg, tmp
++	mrs	\tmp, ctr_el0
++	ubfm	\tmp, \tmp, #16, #19
++	mov	\reg, #4
++	lsl	\reg, \reg, \tmp
++	.endm
++
++	/* No Falkor erratum workaround on this SoC. */
++	.macro	pre_disable_mmu_workaround
++	.endm
++
++	/* copy_page dest, src: copy one PAGE_SIZE page; corrupts dest, src and t1-t8. */
++	.macro	copy_page dest:req src:req t1:req t2:req t3:req t4:req t5:req t6:req t7:req t8:req
++9998:	ldp	\t1, \t2, [\src]
++	ldp	\t3, \t4, [\src, #16]
++	ldp	\t5, \t6, [\src, #32]
++	ldp	\t7, \t8, [\src, #48]
++	add	\src, \src, #64
++	stnp	\t1, \t2, [\dest]
++	stnp	\t3, \t4, [\dest, #16]
++	stnp	\t5, \t6, [\dest, #32]
++	stnp	\t7, \t8, [\dest, #48]
++	add	\dest, \dest, #64
++	tst	\src, #(PAGE_SIZE - 1)
++	b.ne	9998b
++	.endm
++#else
++#include <linux/uaccess.h>
++#include <asm/tlbflush.h>
++#include <asm/cacheflush.h>
++static inline int is_kernel_in_hyp_mode(void) { return 0; }
++bool cpus_are_stuck_in_kernel(void);
++/* 4.2 has no __flush_icache_range; flush_icache_range does not IPI on arm64 4.2. */
++#define __flush_icache_range(start, end) flush_icache_range(start, end)
++/* No LSM hook for kexec image loads before 4.19. */
++#define LOADING_KEXEC_IMAGE 0
++#define security_kernel_load_data(id) 0
++#endif
++
++#endif
+diff --git a/kernel/kexec_compat.c b/kernel/kexec_compat.c
+index cbe476e..8c653a0 100644
+--- a/kernel/kexec_compat.c
++++ b/kernel/kexec_compat.c
+@@ -28,6 +28,7 @@ static void (*machine_shutdown_ptr)(void);
+ static void (*kernel_restart_prepare_ptr)(char*);
+ static void (*migrate_to_reboot_cpu_ptr)(void);
+ static void (*cpu_hotplug_enable_ptr)(void);
++static void (*device_shutdown_ptr)(void);
+ 
+ void machine_shutdown(void)
+ {
+@@ -46,7 +47,14 @@ void migrate_to_reboot_cpu(void)
+ 
+ void cpu_hotplug_enable(void)
+ {
+-	cpu_hotplug_enable_ptr();
++	/* Absent on kernels without CONFIG_HOTPLUG_CPU (QTS 4.2.8): nothing to re-enable. */
++	if (cpu_hotplug_enable_ptr)
++		cpu_hotplug_enable_ptr();
++}
++
++void device_shutdown(void)
++{
++	device_shutdown_ptr();
+ }
+ 
+ static void *ksym(const char *name)
+@@ -59,8 +67,9 @@ int kexec_compat_load()
+ 	if (!(machine_shutdown_ptr = ksym("machine_shutdown"))
+ 	    || !(migrate_to_reboot_cpu_ptr = ksym("migrate_to_reboot_cpu"))
+ 	    || !(kernel_restart_prepare_ptr = ksym("kernel_restart_prepare"))
+-	    || !(cpu_hotplug_enable_ptr = ksym("cpu_hotplug_enable")))
++	    || !(device_shutdown_ptr = ksym("device_shutdown")))
+ 		return -ENOENT;
++	cpu_hotplug_enable_ptr = ksym("cpu_hotplug_enable");
+ 	return 0;
+ }
+ 
+diff --git a/kernel/kexec_drv.c b/kernel/kexec_drv.c
+index 3be4234..f637da1 100644
+--- a/kernel/kexec_drv.c
++++ b/kernel/kexec_drv.c
+@@ -21,6 +21,8 @@
+ 
+ #include <uapi/linux/stat.h>
+ 
++#include <linux/notifier.h>
++#include <linux/moduleparam.h>
+ #include "kexec_compat.h"
+ #include "kexec.h"
+ 
+@@ -57,6 +59,40 @@ static long kexecmod_ioctl(struct file *file, unsigned req, unsigned long arg)
+ 	return -EINVAL;
+ }
+ 
++/*
++ * Kexec on reboot: when armed and an image is loaded, a normal `reboot` jumps
++ * into the loaded kernel instead of resetting the board. We run last in the
++ * reboot notifier chain, i.e. after userspace has stopped services, unmounted
++ * filesystems and stopped the md arrays, and after every other notifier.
++ * Arm with: echo 1 > /sys/module/kexec_mod/parameters/on_reboot
++ */
++static int on_reboot;
++module_param(on_reboot, int, 0644);
++MODULE_PARM_DESC(on_reboot, "Jump into the loaded kernel on reboot (default = 0)");
++
++extern void device_shutdown(void);
++extern void migrate_to_reboot_cpu(void);
++
++static int kexecmod_reboot_notify(struct notifier_block *nb, unsigned long action, void *data)
++{
++	extern struct kimage *kexec_image;
++
++	if (action != SYS_RESTART || !on_reboot || !kexec_image)
++		return NOTIFY_DONE;
++	pr_emerg("on_reboot: shutting devices down and jumping to the loaded kernel\n");
++	kexec_in_progress = true;
++	migrate_to_reboot_cpu();
++	device_shutdown();
++	pr_emerg("on_reboot: devices shut down; jumping\n");
++	machine_kexec(kexec_image);
++	return NOTIFY_DONE; /* not reached */
++}
++
++static struct notifier_block kexecmod_reboot_nb = {
++	.notifier_call = kexecmod_reboot_notify,
++	.priority = INT_MIN,
++};
++
+ static const struct file_operations fops = {
+ 	.owner = THIS_MODULE,
+ 	.unlocked_ioctl = kexecmod_ioctl,
+@@ -92,6 +128,7 @@ kexecmod_init(void)
+ 
+ 	/* Register sysfs object */
+ 	err = sysfs_create_file(kernel_kobj, &(kexec_loaded_attr.attr));
++	register_reboot_notifier(&kexecmod_reboot_nb);
+ 
+ 	pr_info("Kexec functionality now available at /dev/kexec.\n");
+ 
+@@ -104,6 +141,7 @@ static void __exit
+ kexecmod_exit(void)
+ {
+ 	pr_info("Stopping...\n");
++	unregister_reboot_notifier(&kexecmod_reboot_nb);
+ 
+ 	/* Unload compatibility layer */
+ 	kexec_compat_unload();
+diff --git a/user/redir.c b/user/redir.c
+index ee27312..63387cb 100644
+--- a/user/redir.c
++++ b/user/redir.c
+@@ -4,6 +4,7 @@
+ #include <fcntl.h>
+ #include <sys/ioctl.h>
+ #include <sys/syscall.h>
++#include <errno.h>
+ 
+ #define LINUX_REBOOT_CMD_KEXEC 0x45584543
+ 
+@@ -14,8 +15,11 @@ static long dev_kexec_ioctl(int cmd, void *arg)
+ 
+ long syscall(long num, ...)
+ {
+-	if (num != SYS_kexec_load)
+-		abort();
++	if (num != SYS_kexec_load) {
++		/* e.g. kexec_file_load: not provided by the module; let kexec-tools fall back. */
++		errno = ENOSYS;
++		return -1;
++	}
+ 	struct {
+ 		long entry;
+ 		long nsegs;
+-- 
+2.47.3
+

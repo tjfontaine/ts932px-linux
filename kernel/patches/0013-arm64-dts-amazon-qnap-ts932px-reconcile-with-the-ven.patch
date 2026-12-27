@@ -1,0 +1,357 @@
+From a7d0c429e926e3c957c7725051ed62b1bf27cf2b Mon Sep 17 00:00:00 2001
+From: Timothy J Fontaine <tjfontaine@atxconsulting.com>
+Date: Mon, 7 Dec 2026 21:17:13 -0800
+Subject: [PATCH 13/20] arm64: dts: amazon: qnap-ts932px: reconcile with the
+ vendor device tree
+
+Check every guess against the device tree U-Boot passes to QTS (vendor
+Annapurna Labs bindings) and translate what it settles:
+
+ - sbclk is 500 MHz, not mainline's 1 MHz. It clocks the SP805, so the
+   old value would have made a "60 s" watchdog fire after ~60 ms; at
+   500 MHz the SP805's longest timeout is about 17 s (the driver clamps
+   to that). Also give it to the DesignWare I2C, with the vendor's
+   100 ns SDA hold time, and disable SP804 timer0 as the vendor does.
+ - I2C: the DS1337 at 0x68, the PCA9543 at 0x70 and the bay-LED
+   controller at 0x18 are all on the root bus; nothing is described
+   behind the mux. Add the vendor's RX8010 node at 0x32, disabled.
+ - External PCIe ports 0 and 1 are both enabled by the vendor (2 and 3
+   are not). Add port 1 (ECAM 0xfb700000, controller 0xfd820000, DBI at
+   +0x2000, memory window 0xc8010000, INTx SPI 42) and enable both; the
+   DT does not say which one holds the ASMedia switch.
+ - MSI-X frame: SPIs 161-318 (vendor al,msi-base-spi/num-spis), not
+   160-319.
+ - Arch timer: the vendor DT passes clock-frequency = 58333312; keep it
+   in case CNTFRQ_EL0 is not programmed by this firmware.
+ - ramoops: QTS uses 2 MB at 0xb000000 with a 1 MB console (from its
+   built-in command line); match that.
+ - NAND: reg and interrupt confirmed (0xfa100000, SPI 1); add the
+   vendor partition layout, read-only. Still disabled.
+
+Not taken over: the vendor marks the PCIe hosts dma-coherent, but its
+kernel also enables I/O coherency through a CCU driver mainline lacks,
+so the hosts stay non-coherent here.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/amazon/qnap-ts932px.dts | 240 ++++++++++++++------
+ 1 file changed, 170 insertions(+), 70 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/amazon/qnap-ts932px.dts b/arch/arm64/boot/dts/amazon/qnap-ts932px.dts
+index fa5cef638..eb7170786 100644
+--- a/arch/arm64/boot/dts/amazon/qnap-ts932px.dts
++++ b/arch/arm64/boot/dts/amazon/qnap-ts932px.dts
+@@ -2,19 +2,20 @@
+ /*
+  * QNAP TS-932PX (Annapurna Labs Alpine v2 AL-324, 4x Cortex-A57)
+  *
+- * Derived from Pierre Bourdon's QNAP TS-832X board file. Written without
+- * access to the unit's own device tree: every value marked GUESS below must
+- * be checked against the DTB U-Boot hands to QTS (/sys/firmware/fdt on the
+- * running NAS, decompiled with dtc -I dtb -O dts) before relying on it.
++ * Derived from Pierre Bourdon's QNAP TS-832X board file, then checked
++ * against the device tree the unit's U-Boot (alpine_db-2.21.20) passes to
++ * QTS's 4.2.8 kernel. That tree uses Annapurna Labs' vendor bindings; the
++ * values below are translated from it. Comments say "vendor DT" where a
++ * value comes from there and "UNKNOWN" where it still does not settle it.
+  *
+- * Differences from the TS-832X:
+- *  - RTC is a DS1337 at 0x68 (TS-832X: RX8010 at 0x32);
+- *  - 2x 2.5GbE RTL8125 and an ASMedia AHCI controller (bay 5) sit behind
+- *    an ASMedia PCIe switch on an external PCIe port (driven by r8169 and
+- *    ahci, both mainline);
+- *  - the 2x 10GbE SFP+ ports are the SoC's own al_eth functions on the
+- *    internal PCIe bus (no DT node needed; board parameters come from
+- *    U-Boot's scratch registers).
++ * Board specifics:
++ *  - 2x 2.5GbE RTL8125 and an ASMedia AHCI controller (bay 5) behind an
++ *    ASMedia PCIe switch on one of the two enabled external PCIe ports
++ *    (driven by mainline r8169 and ahci);
++ *  - 2x 10GbE SFP+ are the SoC's own al_eth functions on the internal
++ *    PCIe bus (no DT node needed; board parameters come from U-Boot's
++ *    scratch registers);
++ *  - the QNAP MCU (fan, LEDs, buttons, power) is on uart1.
+  */
+ 
+ #include "alpine-v2.dtsi"
+@@ -34,8 +35,9 @@ chosen {
+ 	};
+ 
+ 	/*
+-	 * No /memory node: U-Boot (bootm with an FDT) fills it in, as it does
+-	 * for QTS. The board has 16 GB in one SO-DIMM.
++	 * No /memory node: U-Boot fills it in. Vendor DT: 16 GB in four ranges,
++	 * 2 GB at 0, 4 GB at 0x1_0000_0000, 8 GB at 0x2_0000_0000 and 2 GB at
++	 * 0x4_0000_0000.
+ 	 */
+ 
+ 	reserved-memory {
+@@ -43,25 +45,29 @@ reserved-memory {
+ 		#size-cells = <2>;
+ 		ranges;
+ 
+-		/* Secure monitor firmware lives in the lowest 1 MB (as TS-832X). */
++		/*
++		 * Secure monitor firmware lives in the lowest 1 MB (vendor DT:
++		 * /memreserve/ 0x0 0x100000).
++		 */
+ 		firmware@0 {
+ 			reg = <0x0 0x0 0x0 0x100000>;
+ 			no-map;
+ 		};
+ 
+ 		/*
+-		 * GUESS (size): QTS keeps ramoops at 0xb000000; reusing it means a
+-		 * crashed boot of this kernel can be read back after the next boot
+-		 * of either kernel. The size QTS uses is not known yet; 1 MB is
+-		 * conservative. Check QTS's /proc/cmdline or /proc/iomem.
++		 * QTS's pstore region: its built-in command line has
++		 * memmap=2M$0xb000000 ramoops.mem_address=0xb000000
++		 * ramoops.mem_size=0x200000 ramoops.console_size=0x100000.
++		 * Same 2 MB here, same console size and no ECC; record and pmsg
++		 * sizes are ours (QTS uses 4 KB records), so each kernel reads
++		 * back only its own oops records.
+ 		 */
+ 		ramoops@b000000 {
+ 			compatible = "ramoops";
+-			reg = <0x0 0x0b000000 0x0 0x100000>;
++			reg = <0x0 0x0b000000 0x0 0x200000>;
++			console-size = <0x100000>;
+ 			record-size = <0x20000>;
+-			console-size = <0x40000>;
+-			pmsg-size = <0x20000>;
+-			ecc-size = <16>;
++			pmsg-size = <0x40000>;
+ 		};
+ 	};
+ 
+@@ -73,10 +79,11 @@ cpu-thermal {
+ 
+ 			trips {
+ 				/*
+-				 * No cooling device: the fan is driven through the MCU
+-				 * on ttyS1 by a userspace daemon. Power-off is not
+-				 * implemented on this SoC, so a critical trip ends in
+-				 * a halted (WFI) system rather than a powered-off one.
++				 * Vendor DT: the same single 105 C critical trip.
++				 * No cooling device: the fan is driven through the
++				 * MCU on ttyS1 by a userspace daemon. Power-off is
++				 * not implemented, so a critical trip ends in a
++				 * halted (WFI) system rather than a powered-off one.
+ 				 */
+ 				cpu-crit {
+ 					type = "critical";
+@@ -88,74 +95,167 @@ cpu-crit {
+ 	};
+ };
+ 
++/*
++ * Vendor DT: arch-timer clock-frequency = 58333312. Mainline omits it and
++ * reads CNTFRQ_EL0; keep the vendor value in case this firmware leaves
++ * CNTFRQ unprogrammed (QTS has always booted with it in the DT).
++ */
++&{/timer} {
++	clock-frequency = <58333312>;
++};
++
++/*
++ * Vendor DT: sbclk is a 500 MHz fixed clock (mainline's alpine-v2.dtsi says
++ * 1 MHz, which is wrong for this board). It clocks the SP805 watchdog, the
++ * SP804 timers and the DesignWare I2C. At 500 MHz the SP805's longest
++ * timeout is 2 * 2^32 / 500 MHz, about 17 s.
++ */
++&sbclk {
++	clock-frequency = <500000000>;
++};
++
++/* Vendor DT: timer0 is disabled; the arch timer is the time source. */
++&timer0 {
++	status = "disabled";
++};
++
++/*
++ * Vendor DT: the MSI-X frame uses SPIs 161-318 (al,msi-base-spi = 0xa1,
++ * al,msi-num-spis = 0x9e), not mainline's 160-319.
++ */
++&msix {
++	al,msi-base-spi = <161>;
++	al,msi-num-spis = <158>;
++};
++
++/*
++ * Vendor DT ("i2c-pld" at 0xfd880000): every device is on the root bus, not
++ * behind the mux: DS1337 RTC at 0x68, an RX8010 RTC node at 0x32 (the same
++ * vendor tree serves the TS-832X, which has that chip), the bay-LED
++ * controller ("pic,722A") at 0x18 and the PCA9543 at 0x70 with no children.
++ */
+ &i2c {
+ 	status = "okay";
++	clocks = <&sbclk>;
++	i2c-sda-hold-time-ns = <100>;
++
++	rtc: rtc@68 {
++		compatible = "dallas,ds1337";
++		reg = <0x68>;
++		wakeup-source;
++	};
+ 
+ 	/*
+-	 * GUESS (address): the PCA9543 2-channel mux. 0x70 is where the
+-	 * TS-832X has it; the hardware audit found a PCA9543 but did not
+-	 * record its address.
++	 * Listed by the vendor DT, but the hardware audit found a DS1337,
++	 * not an RX8010, on this unit. Disabled; enable it only if i2cdetect
++	 * shows a device at 0x32.
+ 	 */
++	rtc@32 {
++		compatible = "epson,rx8010";
++		reg = <0x32>;
++		status = "disabled";
++	};
++
++	/* Bay LED controller at 0x18: no driver, left undescribed. */
++
+ 	i2c-mux@70 {
+ 		compatible = "nxp,pca9543";
+ 		reg = <0x70>;
+ 		#address-cells = <1>;
+ 		#size-cells = <0>;
+-
+-		/*
+-		 * GUESS (channel): the audit puts the DS1337 at 0x68 behind
+-		 * the PCA9543, but not on which channel. If the RTC does not
+-		 * probe, try channel 1, or move the node to the root bus.
+-		 */
+-		i2c@0 {
+-			reg = <0>;
+-			#address-cells = <1>;
+-			#size-cells = <0>;
+-
+-			rtc: rtc@68 {
+-				compatible = "dallas,ds1337";
+-				reg = <0x68>;
+-			};
+-		};
+-
+-		i2c@1 {
+-			reg = <1>;
+-			#address-cells = <1>;
+-			#size-cells = <0>;
+-
+-			/*
+-			 * The bay LED expander at 0x18 is also behind this mux
+-			 * (channel not recorded). No driver; left undescribed.
+-			 */
+-		};
+ 	};
+ };
+ 
+ /*
+- * GUESS (which port): the ASMedia PCIe switch, with the two RTL8125 2.5GbE
+- * NICs and the ASMedia AHCI controller (bay 5) below it, is assumed to hang
+- * off external PCIe port 0, the one Pierre Bourdon described for the
+- * TS-832X. If lspci on QTS shows them under a different root port (domain),
+- * the matching pcie@ node has to be added from the real DTB; the Alpine v2
+- * addresses of ports 1-3 are not described here because they are unknown.
+- * A USB 3 controller, if the front USB ports have one, sits here too.
++ * Vendor DT: external PCIe ports 0 and 1 are enabled, 2 and 3 disabled. The
++ * ASMedia PCIe switch (two RTL8125 2.5GbE, the bay-5 ASMedia AHCI, perhaps a
++ * USB controller) is on one of the two; the DT does not say which, so both
++ * are enabled here. UNKNOWN: which port; lspci -tv on QTS settles it
++ * (vendor domains: port 0 = 0001, port 1 = 0002).
++ *
++ * The vendor DT marks every PCIe host dma-coherent, but it also has an
++ * "al-ccu" node with io_coherency = <1> that QNAP's kernel uses to turn I/O
++ * coherency on. Mainline has no such driver, so coherency may be off here:
++ * the PCIe hosts stay non-coherent (always safe, slower) until that is
++ * checked.
+  */
+ &pcie_external0 {
+ 	status = "okay";
+ };
+ 
+-/*
+- * GUESS (address, interrupt): the NAND controller that holds QTS's kernel and
+- * rootfs slots. Values are from the Alpine v1 memory map (QNAP TS-431P DTB);
+- * not checked for v2. Disabled: the al_nand module is only for deliberate
+- * reads of that flash; confirm reg/interrupts from the real DTB first.
+- */
+ &{/soc} {
++	/*
++	 * External port 1, translated from the vendor node (registers at
++	 * 0xfd820000, local bridge config space at +0x2000, ECAM window at
++	 * 0xfb700000, memory window at 0xc8010000, INTx on SPI 42). Port 0's
++	 * controller interrupt (SPI 49 in Pierre Bourdon's node) has no
++	 * counterpart in the vendor DT and is omitted; pcie-al does not use it.
++	 */
++	pcie_external1: pcie@fb700000 {
++		compatible = "amazon,al-alpine-v2-pcie";
++		device_type = "pci";
++		#size-cells = <2>;
++		#address-cells = <3>;
++		#interrupt-cells = <1>;
++		reg = <0x0 0xfb700000 0x0 0x00100000>,
++		      <0x0 0xfd820000 0x0 0x00002000>,
++		      <0x0 0xfd822000 0x0 0x00001000>;
++		reg-names = "config", "controller", "dbi";
++		bus-range = <0x00 0xff>;
++		interrupt-map-mask = <0x00 0 0 7>;
++		interrupt-map = <0x0000 0 0 1 &gic GIC_SPI 42 IRQ_TYPE_LEVEL_HIGH>;
++		ranges = <0x02000000 0x0 0xc8010000 0x0 0xc8010000 0x0 0x07ff0000>;
++		msi-parent = <&msix>;
++	};
++
++	/*
++	 * Vendor DT: reg 0xfa100000/0x202000, interrupt SPI 1, clocked by
++	 * sbclk, max-onfi-timing-mode 1 (al_nand's built-in limit is also 1).
++	 * Disabled: the al_nand module is only for deliberate reads of QTS's
++	 * flash. Partitions follow the vendor mtdparts and are read-only.
++	 */
+ 	nand-controller@fa100000 {
+ 		compatible = "al,alpine-nand";
+ 		reg = <0x0 0xfa100000 0x0 0x202000>;
+ 		interrupts = <GIC_SPI 1 IRQ_TYPE_LEVEL_HIGH>;
++		clocks = <&sbclk>;
+ 		status = "disabled";
++
++		partitions {
++			compatible = "fixed-partitions";
++			#address-cells = <1>;
++			#size-cells = <1>;
++
++			partition@0 {
++				label = "boot1_kernel";
++				reg = <0x00000000 0x02000000>;
++				read-only;
++			};
++
++			partition@2000000 {
++				label = "boot1_rootfs2";
++				reg = <0x02000000 0x0d800000>;
++				read-only;
++			};
++
++			partition@f800000 {
++				label = "boot2_kernel";
++				reg = <0x0f800000 0x02000000>;
++				read-only;
++			};
++
++			partition@11800000 {
++				label = "boot2_rootfs2";
++				reg = <0x11800000 0x0d800000>;
++				read-only;
++			};
++
++			partition@1f000000 {
++				label = "config";
++				reg = <0x1f000000 0x00f00000>;
++				read-only;
++			};
++		};
+ 	};
+ };
+ 
+-- 
+2.47.3
+

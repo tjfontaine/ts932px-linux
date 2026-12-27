@@ -1,0 +1,75 @@
+#!/bin/sh
+# Talk to the QNAP MCU (QTS model.conf: MCU_SPEC=SPEC4, MCU_DEV=/dev/ttyS1) from our 7.3 kernel.
+# Runs ON THE BOX (busybox sh), fed over SSH:  ssh root@<nas> sh -s -- <args> < ts-mcu
+#
+# Protocol (from QTS libuLinux_hal.so's command table and termios setup, 2026-12-08; the same
+# as upstream drivers/mfd/qnap-mcu.c): 115200 8N1 raw; a command is ASCII bytes plus one XOR
+# checksum byte; the reply echoes the command, then data, then an XOR checksum. "@0" = ack,
+# "@8" = bad checksum, "@9" = error.
+#
+#   ts-mcu listen [secs]   only listen (no bytes sent), print whatever the MCU sends
+#   ts-mcu read            version, fan RPM, fan PWM, temperatures (read-only commands)
+#   ts-mcu cmd <ascii>     send one command from the read-only allowlist below
+#   ts-mcu setpwm <0|51-255>   the one write we allow: fan 0 duty (@FW0<pwm>), acked with @0
+#
+# Never sends anything else. In particular nothing starting with "@C" (@C0 is power-off) and
+# no EEPROM (0xf7/0xf9) commands. Not for use while the qnap-mcu kernel driver owns ttyS1.
+set -u
+TTY=/dev/ttyS1
+# @OSS: the "O" (options) flag status, 21-byte reply. QTS reads power recovery with it and never
+# writes with it: se_sys_get_power_recovery_mode (PWR_RECOVERY_UNIT = MCU, SPEC 3/4) ->
+# emcu_sys_get_flag_status -> command 0x804f0019 = "@OSS" in libuLinux_hal.so's table; the mode is
+# reply data byte 8 (hal mode; QTS's "turn on automatically" is mode 2, plan doc; other values unmapped). Setters:
+# @OA0..@OA4 (emcu_sys_set_ac_recovery_mode): never sent here. Decoded 2026-12-12 (plan doc).
+RO='%V @FA @FB @FZ0 @FZ1 @T0 @T1 @T2 @T3 @T4 @T5 @OSS'
+
+[ -e /sys/bus/serial/devices/serial0-0 ] && grep -q qnap /sys/bus/serial/devices/serial0-0/modalias 2>/dev/null &&
+  { echo "ttyS1 belongs to the qnap-mcu driver; use /sys/class/hwmon instead" >&2; exit 2; }
+
+setup() { stty -F $TTY 115200 cs8 -cstopb -parenb clocal cread raw -echo -crtscts min 0 time 3; }
+
+# xor of the decimal byte list in $*
+xsum() { x=0; for b in "$@"; do x=$(( x ^ b )); done; echo $x; }
+
+# send the decimal bytes in $*, plus checksum; print the reply as hex + ascii
+send() {
+  c=$(xsum "$@")
+  oct=''; for b in "$@" $c; do oct="$oct\\$(printf %03o $b)"; done
+  exec 3<>$TTY
+  # drop anything stale, then write and read the reply (up to 40 bytes, 0.3 s idle timeout)
+  dd bs=64 count=1 <&3 >/dev/null 2>&1
+  printf "$oct" >&3
+  r=$(dd bs=1 count=40 <&3 2>/dev/null | od -An -tx1 | tr -s ' \n' ' ')
+  exec 3<&-
+  echo "$r"
+}
+
+bytes() { printf %s "$1" | od -An -tu1; }
+
+asc() { for h in $1; do v=$((0x$h)); if [ $v -ge 32 ] && [ $v -lt 127 ]; then printf "\\$(printf %03o $v)"; else printf .; fi; done; }
+
+# check the reply's checksum and print "<cmd> <hex> | <ascii> [csum ok|bad]"
+show() {
+  set -- $2; n=$#; ok=bad
+  if [ $n -ge 2 ]; then
+    x=0; i=0; for h in "$@"; do i=$((i + 1)); [ $i -lt $n ] && x=$(( x ^ 0x$h )); done
+    eval last=\${$n}; [ $x -eq $((0x$last)) ] && ok=ok
+  fi
+  echo "$CMD: $* | $(asc "$*") [csum $ok]"
+}
+
+case "${1:-read}" in
+  listen)
+    setup; echo "listening ${2:-3}s on $TTY (nothing sent)"
+    timeout "${2:-3}" cat $TTY | od -An -tx1 | head -20; echo "(end)" ;;
+  read)
+    setup
+    for CMD in $RO; do show "$CMD" "$(send $(bytes "$CMD"))"; done ;;
+  cmd)
+    CMD=${2:?command}; case " $RO " in *" $CMD "*) ;; *) echo "not in the read-only allowlist: $CMD" >&2; exit 2;; esac
+    setup; show "$CMD" "$(send $(bytes "$CMD"))" ;;
+  setpwm)
+    p=${2:?pwm}; { [ "$p" -eq 0 ] || { [ "$p" -ge 51 ] && [ "$p" -le 255 ]; }; } || { echo "pwm must be 0 or 51-255" >&2; exit 2; }
+    setup; CMD="@FW0 $p"; show "$CMD" "$(send $(bytes @FW0) $p)" ;;
+  *) echo "usage: ts-mcu listen [secs] | read | cmd <ascii> | setpwm <0|51-255>" >&2; exit 2 ;;
+esac

@@ -1,0 +1,122 @@
+From cfbb3a8803dcfd303d842b29eb32a9df2820968d Mon Sep 17 00:00:00 2001
+From: House Agent <house-agent@localhost>
+Date: Wed, 9 Dec 2026 02:49:12 -0800
+Subject: [PATCH 1/3] watchdog: sp805: reload the counter at panic and log the
+ margin
+
+A panic that is not the pretimeout (a soft or hard lockup, an oops) comes
+at any phase of the SP805 counter, up to a period after the last ping, and
+the capture kernel then has less than two periods (~17 s at 500 MHz) to
+boot and re-arm the watchdog. Reload the counter and clear the interrupt
+from a panic notifier (it runs before __crash_kexec with
+crash_kexec_post_notifiers), and log how far away the reset was, so a dump
+shows the margin.
+---
+ drivers/watchdog/sp805_wdt.c | 55 ++++++++++++++++++++++++++++++++++++
+ 1 file changed, 55 insertions(+)
+
+diff --git a/drivers/watchdog/sp805_wdt.c b/drivers/watchdog/sp805_wdt.c
+index b8e5bac20..b7c6caf51 100644
+--- a/drivers/watchdog/sp805_wdt.c
++++ b/drivers/watchdog/sp805_wdt.c
+@@ -22,7 +22,10 @@
+ #include <linux/ioport.h>
+ #include <linux/kernel.h>
+ #include <linux/math64.h>
++#include <linux/console.h>
+ #include <linux/module.h>
++#include <linux/notifier.h>
++#include <linux/panic_notifier.h>
+ #include <linux/moduleparam.h>
+ #include <linux/pm.h>
+ #include <linux/property.h>
+@@ -78,6 +81,7 @@ struct sp805_wdt {
+ 	int				irq;
+ 	bool				fired;		/* pretimeout raised since the last ping */
+ 	bool				irq_off;	/* interrupt disabled after a second expiry */
++	struct notifier_block		panic_nb;
+ };
+ 
+ static bool nowayout = WATCHDOG_NOWAYOUT;
+@@ -102,6 +106,16 @@ module_param(pretimeout_irq, bool, 0444);
+ MODULE_PARM_DESC(pretimeout_irq,
+ 		"Use the SP805 interrupt as a pretimeout (default true; needs an interrupt in the DT)");
+ 
++/*
++ * Diagnostic: flush the consoles from the panic notifier, so a network console
++ * shows the panic before the crash kexec (normally that output waits until
++ * after a failed kexec). Off by default: flushing a console in panic context
++ * can itself hang, which would cost the dump.
++ */
++static bool panic_flush;
++module_param(panic_flush, bool, 0644);
++MODULE_PARM_DESC(panic_flush, "Flush consoles at panic before the crash kexec (diagnostic; default false)");
++
+ /* returns true if wdt is running; otherwise returns false */
+ static bool wdt_is_running(struct watchdog_device *wdd)
+ {
+@@ -111,6 +125,42 @@ static bool wdt_is_running(struct watchdog_device *wdd)
+ 	return (wdtcontrol & ENABLE_MASK) == ENABLE_MASK;
+ }
+ 
++/*
++ * At a panic, reload the counter and clear the interrupt, so the capture
++ * kernel gets two full periods (~17 s at 500 MHz) until the hardware reset,
++ * whatever phase the counter was in (a lockup panic can come up to a period
++ * after the last ping, a pretimeout panic right after the first expiry).
++ * Log what was left, so a dump shows the margin. Runs before __crash_kexec
++ * with crash_kexec_post_notifiers. No lock: another CPU may hold it, stopped.
++ */
++static int sp805_wdt_panic(struct notifier_block *nb, unsigned long ev, void *p)
++{
++	struct sp805_wdt *wdt = container_of(nb, struct sp805_wdt, panic_nb);
++	u64 left, ris, period;
++
++	if (!READ_ONCE(wdt->armed) || !wdt_is_running(&wdt->wdd))
++		return NOTIFY_DONE;
++
++	left = readl_relaxed(wdt->base + WDTVALUE);
++	ris = readl_relaxed(wdt->base + WDTRIS) & INT_MASK;
++	period = (u64)wdt->load_val + 1;
++	if (!ris)
++		left += period;	/* the first expiry only raises the interrupt */
++
++	writel_relaxed(UNLOCK, wdt->base + WDTLOCK);
++	writel_relaxed(wdt->load_val, wdt->base + WDTLOAD);
++	writel_relaxed(INT_MASK, wdt->base + WDTINTCLR);
++	writel_relaxed(LOCK, wdt->base + WDTLOCK);
++	readl_relaxed(wdt->base + WDTLOCK);
++
++	pr_emerg("sp805-wdt: at panic: reset was %llu ms away (interrupt %s); reloaded: %llu ms\n",
++		 div64_u64(left * 1000, wdt->rate), ris ? "set" : "clear",
++		 div64_u64(2 * period * 1000, wdt->rate));
++	if (READ_ONCE(panic_flush))
++		console_flush_on_panic(CONSOLE_FLUSH_PENDING);
++	return NOTIFY_DONE;
++}
++
+ /* This routine finds load value that will reset system in required timeout */
+ static int wdt_setload(struct watchdog_device *wdd, unsigned int timeout)
+ {
+@@ -429,6 +479,9 @@ sp805_wdt_probe(struct amba_device *adev, const struct amba_id *id)
+ 		goto err;
+ 	amba_set_drvdata(adev, wdt);
+ 	WRITE_ONCE(wdt->armed, true);
++	wdt->panic_nb.notifier_call = sp805_wdt_panic;
++	wdt->panic_nb.priority = INT_MAX;	/* before the other panic notifiers */
++	atomic_notifier_chain_register(&panic_notifier_list, &wdt->panic_nb);
+ 
+ 	if (wdt->irq_ok)
+ 		dev_info(&adev->dev, "registration successful: timeout %u s, pretimeout interrupt %d (hardware period %u ms)\n",
+@@ -446,6 +499,8 @@ static void sp805_wdt_remove(struct amba_device *adev)
+ {
+ 	struct sp805_wdt *wdt = amba_get_drvdata(adev);
+ 
++	atomic_notifier_chain_unregister(&panic_notifier_list, &wdt->panic_nb);
++
+ 	watchdog_unregister_device(&wdt->wdd);
+ 	watchdog_set_drvdata(&wdt->wdd, NULL);
+ }
+-- 
+2.47.3
+

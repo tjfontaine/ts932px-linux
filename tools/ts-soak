@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# ts-soak: the 24 h soak of a release under the QTS auto-jump hook, driven from the build host.
+#   ts-soak start [hours]   SMART before, iperf3 server (unit ts-soak-iperf), the watcher (unit
+#                           ts-soak-watch); the watcher starts the load on the box (tools/ts-soak-box)
+#   ts-soak watch <dir> <end-epoch>   the watcher loop (run by the unit): a sample every 5 min
+#   ts-soak stop            stop the load and both units, SMART after, print the summary
+#   ts-soak summary [dir]   counts from samples.log
+# No /run/keep and no harness: the box runs as the hook left it. If it restarts (to QTS), the hook
+# jumps again; the watcher logs the boot change and starts the load again once the new boot has
+# been up 15 min (healthy systems are settled by then, see ts-init).
+# HDD SMART long self-tests run one disk at a time while every drive is below 50 C (a self-test is
+# a drive-internal read). Data (not in git: it holds disk serials): /var/lib/house-agent/qnap/soak/.
+set -euo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+. /var/lib/house-agent/qnap/hosts.env
+SD=/var/lib/house-agent/qnap/soak; PORT=5299
+O="-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5"
+box() { timeout 120 ssh $O root@"$NAS" "$@"; }
+ours() { box 'uname -r' 2>/dev/null | grep -q qnap-ts932px; }
+qts() { timeout 20 ssh -o BatchMode=yes -o ConnectTimeout=5 admin@"$NAS" 'uname -r' 2>/dev/null | grep -qx 4.2.8; }
+now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+cur() { readlink -f $SD/current; }
+
+smart() {  # smart <dir> <before|after>: full text to the data dir, wear numbers to attempts.jsonl
+  box 'for d in /dev/sd?; do echo "== $d $(readlink -f /sys/block/${d#/dev/}/device | grep -o "000[0-9]:[0-9a-f]*:[0-9a-f.]*" | tail -1)"; smartctl -i -A -l selftest $d; done' > "$1/smart-$2.txt" 2>&1 || true
+  ssd=$(box 'for b in /sys/block/sd?; do [ "$(cat $b/queue/rotational)" = 0 ] && echo ${b##*/}; done; true' | head -1)
+  box "smartctl -A /dev/$ssd" | python3 -c '
+import json, sys, time
+a = {}
+for l in sys.stdin:
+    f = l.split()
+    if len(f) > 9 and f[0] in ("246", "202"): a[f[0]] = int(f[9])
+print(json.dumps({"label": "smart-'"$2"'-soak", "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "kind": "smart",
+  "disk": "log SSD (ts-* partitions)", "smart": {"246_total_lbas_written": a.get("246"), "202_percent_lifetime_used": a.get("202")},
+  "note": "'"$2"' the 24 h soak ('"$(basename "$1")"')"}))' >> "$HERE/../attempts.jsonl"
+  tail -1 "$HERE/../attempts.jsonl"
+}
+
+case "${1:-}" in
+  start)
+    H=${2:-24}; ours || { echo "the box is not in our system" >&2; exit 1; }
+    id=$(date -u +%Y%m%dT%H%M%SZ); d=$SD/$id; mkdir -p "$d"; ln -sfn "$d" $SD/current
+    smart "$d" before
+    box 'for b in /sys/block/sd?; do [ "$(cat $b/queue/rotational)" = 1 ] && echo ${b##*/} $(ls -l /dev/disk/by-id/ | grep -m1 "ata-.* ../../${b##*/}$" | awk "{print \$9}"); done; true' > "$d/hdds"
+    sudo systemctl stop ts-soak-iperf ts-soak-watch 2>/dev/null || true
+    sudo systemd-run -q --unit=ts-soak-iperf -p MemoryMax=256M -- iperf3 -s -p $PORT
+    sudo systemd-run -q --unit=ts-soak-watch -p MemoryMax=256M --uid="$(id -u)" --gid="$(id -g)" \
+      -- "$HERE/ts-soak" watch "$d" $(( $(date +%s) + H * 3600 ))
+    echo "soak $id started for $H h: $d"
+    ;;
+  watch)
+    set +e  # a failed probe must not end the watcher
+    d=${2:?dir}; end=${3:?end epoch}; srv=$(ip -4 route get "$NAS" | grep -o 'src [0-9.]*' | cut -d' ' -f2)
+    log() { echo "$(now) $*" >> "$d/events.log"; }
+    lastboot=; st_disk=; st_t0=0
+    log "watcher up (end $(date -u -d @$end +%FT%TZ))"
+    while [ "$(date +%s)" -lt "$end" ]; do
+      if ours; then
+        s=$(box sh -s sample < "$HERE/ts-soak-box" 2>/dev/null) || s="sample failed"
+        echo "$(now) ours host_epoch=$(date +%s) $s" >> "$d/samples.log"
+        boot=$(echo "$s" | grep -o 'boot=[^ ]*' || true); up=$(echo "$s" | grep -o ' up=[0-9]*' | cut -d= -f2)
+        [ -n "$lastboot" ] && [ "$boot" != "$lastboot" ] && log "NEW BOOT ($lastboot -> $boot, up ${up}s)"
+        lastboot=$boot
+        if echo "$s" | grep -q 'soakload=none' && [ "${up:-0}" -ge 900 ]; then
+          box 'mkdir -p /run/ts-soak; cat > /run/ts-soak/ts-soak-box' < "$HERE/ts-soak-box"
+          box "setsid sh /run/ts-soak/ts-soak-box run $srv $PORT >/dev/null 2>&1 </dev/null &"
+          log "load started on $boot"
+        fi
+        # SMART long self-tests, one disk at a time, while all drives are below 50 C
+        hot=$(echo "$s" | grep -o 'drives=[0-9,]*' | cut -d= -f2 | tr ',' '\n' | sort -n | tail -1)
+        if [ -n "$st_disk" ]; then
+          dev=$(box "readlink -f /dev/disk/by-id/$st_disk" | sed 's#/dev/##')
+          r=$(box "smartctl -c /dev/$dev" | grep -A1 'Self-test execution status' | tr -s ' \t' ' ' | tr '\n' ' ')
+          if echo "$r" | grep -q 'in progress'; then
+            box "mkdir -p /run/ts-soak; echo $dev > /run/ts-soak/selftest"
+            [ "${hot:-0}" -ge 55 ] && { box "smartctl -X /dev/$dev" >/dev/null; log "self-test $dev aborted: a drive at ${hot} C"; st_disk=; box 'rm -f /run/ts-soak/selftest'; }
+          else
+            log "self-test $dev ended after $(( ($(date +%s) - st_t0) / 60 )) min: $(box "smartctl -l selftest /dev/$dev" | grep -m1 '^# 1' | tr -s ' ')"
+            echo "$st_disk" >> "$d/selftest.done"; st_disk=; box 'rm -f /run/ts-soak/selftest'
+          fi
+        elif [ "${hot:-99}" -lt 50 ]; then
+          next=$(awk '{print $2}' "$d/hdds" | grep -vxF -f <(cat "$d/selftest.done" 2>/dev/null; echo _) | head -1 || true)
+          if [ -n "$next" ]; then
+            dev=$(box "readlink -f /dev/disk/by-id/$next" | sed 's#/dev/##')
+            box "smartctl -t long /dev/$dev" > /dev/null && { st_disk=$next; st_t0=$(date +%s); box "mkdir -p /run/ts-soak; echo $dev > /run/ts-soak/selftest"; log "self-test long started on $dev (drives max ${hot} C)"; }
+          fi
+        fi
+      elif qts; then echo "$(now) qts" >> "$d/samples.log"; [ "$lastboot" != qts ] && log "box in QTS"; lastboot=qts
+      else echo "$(now) down" >> "$d/samples.log"
+      fi
+      sleep 300
+    done
+    log "soak time over"
+    ;;
+  stop)
+    d=$(cur); sudo systemctl stop ts-soak-watch ts-soak-iperf 2>/dev/null || true
+    if ours; then
+      box sh -s stop < "$HERE/ts-soak-box" || true
+      box 'docker rm -f ts-soak >/dev/null 2>&1; for d in /dev/sd?; do smartctl -c $d 2>/dev/null | grep -q "in progress" && smartctl -X $d >/dev/null; done; rm -rf /var/lib/ts932px/soak; true'
+      smart "$d" after
+    else echo "the box is not in our system: SMART after not taken" >&2; fi
+    "$0" summary "$d"
+    ;;
+  summary)
+    d=${2:-$(cur)}; f=$d/samples.log
+    echo "soak $(basename "$d"): $(head -1 "$f" | cut -d' ' -f1) .. $(tail -1 "$f" | cut -d' ' -f1), samples $(wc -l < "$f")"
+    echo "states: $(awk '{print $2}' "$f" | sort | uniq -c | tr -s ' ' | tr '\n' ' ')"
+    echo "boots: $(grep -o 'boot=[^ ]*' "$f" | uniq | wc -l); bay5 missing: $(grep ' ours ' "$f" | grep -c 'bay5=none' || true); tabort set: $(grep -c 'bay5_tabort=1' "$f" || true)"
+    for k in ata_err pcie_err eth_abort io_err oom; do echo "$k max: $(grep -o "$k=[0-9]*" "$f" | cut -d= -f2 | sort -n | tail -1)"; done
+    echo "fails seen: $(grep -o 'fails=[^ ]*' "$f" | sort | uniq -c | tr -s ' ' | tr '\n' ' ')"
+    echo "cpu max: $(grep -o 'cpu=[0-9]*' "$f" | cut -d= -f2 | sort -n | tail -1) C; drive max: $(grep -o 'drives=[0-9,]*' "$f" | cut -d= -f2 | tr ',' '\n' | sort -n | tail -1) C; memavail min: $(grep -o 'memavail=[0-9]*' "$f" | cut -d= -f2 | sort -n | head -1) M"
+    echo "clock: $(grep -o 'clock=[^ ]*' "$f" | cut -d: -f1 | sort | uniq -c | tr -s ' ' | tr '\n' ' '); box-host max skew: $(awk '/ ours /{for(i=1;i<=NF;i++){if($i~/^host_epoch=/){h=substr($i,12)} if($i~/^epoch=/){e=substr($i,7)}} s=e-h; if(s<0)s=-s; if(s>m)m=s} END{print m+0}' "$f") s"
+    echo "events:"; sed 's/^/  /' "$d/events.log"
+    ;;
+  *) sed -n '2,13p' "$0"; exit 2 ;;
+esac

@@ -1,0 +1,297 @@
+From a52fbc746ab4f93a6d082684927302482a9f6272 Mon Sep 17 00:00:00 2001
+From: Timothy J Fontaine <tjfontaine@atxconsulting.com>
+Date: Tue, 8 Dec 2026 21:55:08 -0800
+Subject: [PATCH 28/30] watchdog: sp805: use the expiry interrupt as a
+ pretimeout
+
+The SP805 raises WDOGINT when its counter first reaches zero and resets
+only on the second expiry with the interrupt still set (ARM DDI 0270B).
+Upstream ignores the interrupt, so a starved or wedged system is reset
+with no record. When the device has an interrupt (and
+sp805_wdt.pretimeout_irq is not 0), request it and report the first
+expiry to the watchdog core's pretimeout governor (panic by default, so
+kdump runs). The handler clears the interrupt, which reloads the
+counter, so the hardware reset stays one full period away as a backstop.
+Only the first expiry after a ping is cleared: a second one (a governor
+that did not panic, or a panic that got nowhere) masks the interrupt
+until the next ping and leaves it set, so the hardware resets at the
+expiry after that. The handler never keeps a starved system alive.
+
+At fast clocks the SP805 period is short (2^32 ticks, about 8.6 s at
+500 MHz): tell the core the hardware limit (max_hw_heartbeat_ms) so it
+pings in between and userspace can use a longer software timeout. The
+driver lock becomes irq-safe because the handler takes it.
+---
+ drivers/watchdog/sp805_wdt.c | 147 ++++++++++++++++++++++++++++++++---
+ 1 file changed, 138 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/watchdog/sp805_wdt.c b/drivers/watchdog/sp805_wdt.c
+index c2125f204..b8e5bac20 100644
+--- a/drivers/watchdog/sp805_wdt.c
++++ b/drivers/watchdog/sp805_wdt.c
+@@ -18,6 +18,7 @@
+ #include <linux/bitops.h>
+ #include <linux/clk.h>
+ #include <linux/io.h>
++#include <linux/interrupt.h>
+ #include <linux/ioport.h>
+ #include <linux/kernel.h>
+ #include <linux/math64.h>
+@@ -72,6 +73,11 @@ struct sp805_wdt {
+ 	u64				rate;
+ 	struct amba_device		*adev;
+ 	unsigned int			load_val;
++	bool				irq_ok;
++	bool				armed;
++	int				irq;
++	bool				fired;		/* pretimeout raised since the last ping */
++	bool				irq_off;	/* interrupt disabled after a second expiry */
+ };
+ 
+ static bool nowayout = WATCHDOG_NOWAYOUT;
+@@ -79,6 +85,23 @@ module_param(nowayout, bool, 0);
+ MODULE_PARM_DESC(nowayout,
+ 		"Set to 1 to keep watchdog running after device release");
+ 
++/*
++ * The SP805 raises WDOGINT when its counter first reaches zero and only
++ * asserts reset when it reaches zero a second time with the interrupt still
++ * set (ARM DDI 0270B, "Watchdog operation"). With the interrupt wired up,
++ * treat the first expiry as a pretimeout: the watchdog core's pretimeout
++ * governor (panic by default) runs, so a starved or wedged system panics
++ * into kdump instead of being reset with no record. The hardware reset stays
++ * as the backstop one period later. The longest SP805 period at a fast clock
++ * is short (2^32 ticks, ~8.6 s at 500 MHz), so the driver also tells the core
++ * its hardware limit and lets the core ping in between, which allows
++ * software timeouts longer than the hardware can count.
++ */
++static bool pretimeout_irq = true;
++module_param(pretimeout_irq, bool, 0444);
++MODULE_PARM_DESC(pretimeout_irq,
++		"Use the SP805 interrupt as a pretimeout (default true; needs an interrupt in the DT)");
++
+ /* returns true if wdt is running; otherwise returns false */
+ static bool wdt_is_running(struct watchdog_device *wdd)
+ {
+@@ -93,9 +116,28 @@ static int wdt_setload(struct watchdog_device *wdd, unsigned int timeout)
+ {
+ 	struct sp805_wdt *wdt = watchdog_get_drvdata(wdd);
+ 	u64 load, rate;
++	unsigned long flags;
+ 
+ 	rate = wdt->rate;
+ 
++	if (wdt->irq_ok) {
++		/*
++		 * Interrupt (pretimeout) after min(timeout, hardware maximum)
++		 * since the last ping; the core pings in between for longer
++		 * timeouts. Reset follows one period after the interrupt.
++		 */
++		u64 ms = min_t(u64, (u64)timeout * 1000,
++			       wdt->wdd.max_hw_heartbeat_ms);
++
++		load = div_u64(rate * ms, 1000) - 1;
++		load = clamp_t(u64, load, LOAD_MIN, LOAD_MAX);
++		spin_lock_irqsave(&wdt->lock, flags);
++		wdt->load_val = load;
++		wdd->timeout = timeout;
++		spin_unlock_irqrestore(&wdt->lock, flags);
++		return 0;
++	}
++
+ 	/*
+ 	 * sp805 runs counter with given value twice, after the end of first
+ 	 * counter it gives an interrupt and then starts counter again. If
+@@ -107,11 +149,11 @@ static int wdt_setload(struct watchdog_device *wdd, unsigned int timeout)
+ 	load = (load > LOAD_MAX) ? LOAD_MAX : load;
+ 	load = (load < LOAD_MIN) ? LOAD_MIN : load;
+ 
+-	spin_lock(&wdt->lock);
++	spin_lock_irqsave(&wdt->lock, flags);
+ 	wdt->load_val = load;
+ 	/* roundup timeout to closest positive integer value */
+ 	wdd->timeout = div_u64((load + 1) * 2 + (rate / 2), rate);
+-	spin_unlock(&wdt->lock);
++	spin_unlock_irqrestore(&wdt->lock, flags);
+ 
+ 	return 0;
+ }
+@@ -121,14 +163,15 @@ static unsigned int wdt_timeleft(struct watchdog_device *wdd)
+ {
+ 	struct sp805_wdt *wdt = watchdog_get_drvdata(wdd);
+ 	u64 load;
++	unsigned long flags;
+ 
+-	spin_lock(&wdt->lock);
++	spin_lock_irqsave(&wdt->lock, flags);
+ 	load = readl_relaxed(wdt->base + WDTVALUE);
+ 
+ 	/*If the interrupt is inactive then time left is WDTValue + WDTLoad. */
+ 	if (!(readl_relaxed(wdt->base + WDTRIS) & INT_MASK))
+ 		load += (u64)wdt->load_val + 1;
+-	spin_unlock(&wdt->lock);
++	spin_unlock_irqrestore(&wdt->lock, flags);
+ 
+ 	return div_u64(load, wdt->rate);
+ }
+@@ -152,6 +195,7 @@ wdt_restart(struct watchdog_device *wdd, unsigned long mode, void *cmd)
+ static int wdt_config(struct watchdog_device *wdd, bool ping)
+ {
+ 	struct sp805_wdt *wdt = watchdog_get_drvdata(wdd);
++	unsigned long flags;
+ 	int ret;
+ 
+ 	if (!ping) {
+@@ -163,11 +207,16 @@ static int wdt_config(struct watchdog_device *wdd, bool ping)
+ 		}
+ 	}
+ 
+-	spin_lock(&wdt->lock);
++	spin_lock_irqsave(&wdt->lock, flags);
+ 
+ 	writel_relaxed(UNLOCK, wdt->base + WDTLOCK);
+ 	writel_relaxed(wdt->load_val, wdt->base + WDTLOAD);
+ 	writel_relaxed(INT_MASK, wdt->base + WDTINTCLR);
++	wdt->fired = false;
++	if (wdt->irq_off) {
++		wdt->irq_off = false;
++		enable_irq(wdt->irq);
++	}
+ 
+ 	if (!ping)
+ 		writel_relaxed(INT_ENABLE | RESET_ENABLE, wdt->base +
+@@ -177,7 +226,7 @@ static int wdt_config(struct watchdog_device *wdd, bool ping)
+ 
+ 	/* Flush posted writes. */
+ 	readl_relaxed(wdt->base + WDTLOCK);
+-	spin_unlock(&wdt->lock);
++	spin_unlock_irqrestore(&wdt->lock, flags);
+ 
+ 	return 0;
+ }
+@@ -197,8 +246,9 @@ static int wdt_enable(struct watchdog_device *wdd)
+ static int wdt_disable(struct watchdog_device *wdd)
+ {
+ 	struct sp805_wdt *wdt = watchdog_get_drvdata(wdd);
++	unsigned long flags;
+ 
+-	spin_lock(&wdt->lock);
++	spin_lock_irqsave(&wdt->lock, flags);
+ 
+ 	writel_relaxed(UNLOCK, wdt->base + WDTLOCK);
+ 	writel_relaxed(0, wdt->base + WDTCONTROL);
+@@ -206,7 +256,7 @@ static int wdt_disable(struct watchdog_device *wdd)
+ 
+ 	/* Flush posted writes. */
+ 	readl_relaxed(wdt->base + WDTLOCK);
+-	spin_unlock(&wdt->lock);
++	spin_unlock_irqrestore(&wdt->lock, flags);
+ 
+ 	clk_disable_unprepare(wdt->clk);
+ 
+@@ -218,6 +268,57 @@ static const struct watchdog_info wdt_info = {
+ 	.identity = MODULE_NAME,
+ };
+ 
++static const struct watchdog_info wdt_info_pretimeout = {
++	.options = WDIOF_MAGICCLOSE | WDIOF_SETTIMEOUT | WDIOF_KEEPALIVEPING |
++		   WDIOF_PRETIMEOUT,
++	.identity = MODULE_NAME,
++};
++
++/*
++ * First expiry since the last ping: clear the interrupt (which also reloads
++ * the counter, so the hardware reset is a full period away again and the
++ * panic/kdump path has that long), then hand over to the pretimeout governor.
++ * A second expiry with no ping in between (a governor that did not panic, or
++ * a panic that did not get anywhere) leaves the interrupt set, so the next
++ * expiry resets the system: the interrupt is masked until the next ping
++ * instead of firing continuously. The handler never keeps a starved system
++ * alive.
++ */
++static irqreturn_t sp805_wdt_irq(int irq, void *data)
++{
++	struct sp805_wdt *wdt = data;
++	unsigned long flags;
++	bool first;
++
++	if (!(readl_relaxed(wdt->base + WDTMIS) & INT_MASK))
++		return IRQ_NONE;
++
++	spin_lock_irqsave(&wdt->lock, flags);
++	first = !wdt->fired;
++	if (first) {
++		wdt->fired = true;
++		writel_relaxed(UNLOCK, wdt->base + WDTLOCK);
++		writel_relaxed(INT_MASK, wdt->base + WDTINTCLR);
++		writel_relaxed(LOCK, wdt->base + WDTLOCK);
++		readl_relaxed(wdt->base + WDTLOCK);
++	} else if (!wdt->irq_off) {
++		wdt->irq_off = true;
++		disable_irq_nosync(irq);
++	}
++	spin_unlock_irqrestore(&wdt->lock, flags);
++
++	if (!first) {
++		pr_emerg("sp805-wdt: expired again with no ping: reset at the next expiry\n");
++		return IRQ_HANDLED;
++	}
++	if (READ_ONCE(wdt->armed)) {
++		pr_emerg("sp805-wdt: expired (no ping for %u s): pretimeout\n",
++			 wdt->wdd.timeout);
++		watchdog_notify_pretimeout(&wdt->wdd);
++	}
++	return IRQ_HANDLED;
++}
++
+ static const struct watchdog_ops wdt_ops = {
+ 	.owner		= THIS_MODULE,
+ 	.start		= wdt_enable,
+@@ -286,6 +387,29 @@ sp805_wdt_probe(struct amba_device *adev, const struct amba_id *id)
+ 	 * If 'timeout-sec' devicetree property is specified, use that.
+ 	 * Otherwise, use DEFAULT_TIMEOUT
+ 	 */
++	if (pretimeout_irq && adev->irq[0] > 0) {
++		/* a stale interrupt must not fire the pretimeout at request */
++		writel_relaxed(UNLOCK, wdt->base + WDTLOCK);
++		writel_relaxed(INT_MASK, wdt->base + WDTINTCLR);
++		writel_relaxed(LOCK, wdt->base + WDTLOCK);
++		readl_relaxed(wdt->base + WDTLOCK);
++		ret = devm_request_irq(&adev->dev, adev->irq[0], sp805_wdt_irq,
++				       0, MODULE_NAME, wdt);
++		if (ret) {
++			dev_warn(&adev->dev, "no pretimeout: irq %d: %d\n",
++				 adev->irq[0], ret);
++		} else {
++			wdt->irq_ok = true;
++			wdt->irq = adev->irq[0];
++			wdt->wdd.info = &wdt_info_pretimeout;
++			/* the interrupt comes after LOAD_MAX + 1 ticks */
++			wdt->wdd.max_hw_heartbeat_ms =
++				div64_u64(((u64)LOAD_MAX + 1) * 1000, wdt->rate);
++			wdt->wdd.min_timeout = 1;
++			wdt->wdd.max_timeout = 3600;
++		}
++	}
++
+ 	wdt->wdd.timeout = DEFAULT_TIMEOUT;
+ 	watchdog_init_timeout(&wdt->wdd, 0, &adev->dev);
+ 	wdt_setload(&wdt->wdd, wdt->wdd.timeout);
+@@ -304,8 +428,13 @@ sp805_wdt_probe(struct amba_device *adev, const struct amba_id *id)
+ 	if (ret)
+ 		goto err;
+ 	amba_set_drvdata(adev, wdt);
++	WRITE_ONCE(wdt->armed, true);
+ 
+-	dev_info(&adev->dev, "registration successful\n");
++	if (wdt->irq_ok)
++		dev_info(&adev->dev, "registration successful: timeout %u s, pretimeout interrupt %d (hardware period %u ms)\n",
++			 wdt->wdd.timeout, adev->irq[0], wdt->wdd.max_hw_heartbeat_ms);
++	else
++		dev_info(&adev->dev, "registration successful\n");
+ 	return 0;
+ 
+ err:
+-- 
+2.47.3
+

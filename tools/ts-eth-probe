@@ -1,0 +1,64 @@
+#!/bin/sh
+# Evidence for a dead al_eth port under our 7.3 kernel (open work 1a), then a down/up test.
+# Runs ON THE BOX (busybox sh), fed over SSH from the other port:
+#   ssh root@<.176> 'sh -s eth1 [noupdown]' < ts-eth-probe
+# Reads: ip -s link, /proc/interrupts, per-IRQ sysfs, the MSI-X capability from PCI config space,
+# al_eth dmesg, the driver's own UDMA register dump (sysfs udma_dump_*, HAL al_udma_regs_print via
+# dynamic debug; reads UDMA state/log registers only, no interrupt-cause registers). No /dev/mem,
+# no drivers_probe. Then, unless "noupdown": ip link set <if> down/up and checks whether it revives
+# (interrupts counting, tx > 0, a DHCP lease within 30 s).
+IF=${1:-eth1}; MODE=${2:-}
+D=/sys/class/net/$IF/device; PCI=$(basename "$(readlink $D)")
+sec() { echo "=== $*"; }
+irqs() { grep -E "[[:space:]]$IF\$|@pci:$PCI\$|$IF-" /proc/interrupts; }
+irqsum() { irqs | awk '{s=0; for (i=2; i<=NF; i++) if ($i ~ /^[0-9]+$/) s+=$i; else break; t+=s} END {print t+0}'; }
+txp() { cat /sys/class/net/$IF/statistics/tx_packets; }
+
+sec "uptime $(cut -d' ' -f1 /proc/uptime) $IF pci=$PCI carrier=$(cat /sys/class/net/$IF/carrier) operstate=$(cat /sys/class/net/$IF/operstate)"
+sec "ip -s link"; ip -s link show $IF
+sec "ip addr"; ip -4 addr show $IF
+sec "interrupts (header + $IF)"; head -1 /proc/interrupts; irqs
+sec "per-irq"
+for n in $(irqs | awk -F: '{print $1}' | tr -d ' '); do
+  k=/sys/kernel/irq/$n
+  echo "irq $n hwirq=$(cat $k/hwirq 2>/dev/null) chip=$(cat $k/chip_name 2>/dev/null) type=$(cat $k/type 2>/dev/null) actions=$(cat $k/actions 2>/dev/null) aff=$(cat /proc/irq/$n/smp_affinity_list 2>/dev/null) eff=$(cat /proc/irq/$n/effective_affinity_list 2>/dev/null)"
+done
+sec "msi_irqs"; ls $D/msi_irqs 2>&1 | tr '\n' ' '; echo
+for f in $D/msi_irqs/*; do [ -e "$f" ] && echo "${f##*/}=$(cat $f)"; done | tr '\n' ' '; echo
+sec "pci config (first 256 bytes)"; hexdump -C $D/config | head -17
+# MSI-X capability (id 0x11): message control word = enable (bit 15), function mask (bit 14), table size
+cfg=$(hexdump -v -e '1/1 "%02x "' $D/config)
+p=$(echo $cfg | awk '{print $53}'); p=$((0x$p)); n=0
+while [ $p -ne 0 ] && [ $n -lt 16 ]; do
+  id=$(echo $cfg | awk -v i=$((p + 1)) '{print $i}'); nx=$(echo $cfg | awk -v i=$((p + 2)) '{print $i}')
+  if [ "$id" = 11 ]; then
+    lo=$(echo $cfg | awk -v i=$((p + 3)) '{print $i}'); hi=$(echo $cfg | awk -v i=$((p + 4)) '{print $i}')
+    c=$((0x$hi$lo)); echo "msix cap at 0x$(printf %x $p): ctrl=0x$hi$lo enable=$(( (c >> 15) & 1 )) fmask=$(( (c >> 14) & 1 )) size=$(( (c & 0x7ff) + 1 ))"
+  fi
+  p=$((0x$nx)); n=$((n + 1))
+done
+sec "dmesg al_eth / $IF"; dmesg | grep -E "al_eth|$IF|$PCI|alpine-msix|msix" | tail -40
+sec "UDMA dump (driver sysfs, HAL al_udma_regs_print)"
+DC=/sys/kernel/debug/dynamic_debug/control
+if [ -w $DC ] && [ -e $D/udma_dump_m2s_regs ]; then
+  echo 'file al_hal_udma_debug.c +p' > $DC
+  m=$(dmesg | wc -l)
+  echo 2f > $D/udma_dump_m2s_regs; echo 2f > $D/udma_dump_s2m_regs
+  echo 'file al_hal_udma_debug.c -p' > $DC
+  dmesg | tail -n +$((m + 1)) | head -200
+else
+  echo "no dynamic_debug control or no udma_dump attribute ($D)"; ls $D | grep -i udma
+fi
+[ "$MODE" = noupdown ] && exit 0
+
+sec "down/up test"
+i0=$(irqsum); t0=$(txp)
+ip link set $IF down; sleep 2; ip link set $IF up
+t=0; while [ $t -lt 30 ] && [ "$(cat /sys/class/net/$IF/carrier)" != 1 ]; do sleep 1; t=$((t + 1)); done
+echo "carrier after ${t}s: $(cat /sys/class/net/$IF/carrier)"
+timeout 30 udhcpc -i $IF -n -q -t 5 -T 3 -s /etc/udhcpc.script >/dev/null 2>&1; echo "udhcpc rc=$?"
+sleep 3
+i1=$(irqsum); t1=$(txp)
+echo "irqs $i0 -> $i1, tx $t0 -> $t1, addr=$(ip -4 -o addr show $IF | grep -o 'inet [0-9.]*' | cut -d. -f4)"
+[ $i1 -gt $i0 ] && [ $t1 -gt $t0 ] && echo "REVIVED by down/up" || echo "NOT revived by down/up"
+irqs

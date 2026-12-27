@@ -1,0 +1,74 @@
+From 14c1c80529d0d9ab4e59c6c31bd77d0d3b84c92f Mon Sep 17 00:00:00 2001
+From: Timothy J Fontaine <tjfontaine@atxconsulting.com>
+Date: Tue, 8 Dec 2026 10:10:29 -0800
+Subject: [PATCH] kexec: arm64: each core disables and clears its own SGIs/PPIs
+ at its redistributor before CPU_OFF (QTS keeps sending IPIs to parked cores)
+
+---
+ kernel/arch/arm64/park_cpus.c | 36 +++++++++++++++++++++++++++++++++++
+ 1 file changed, 36 insertions(+)
+
+diff --git a/kernel/arch/arm64/park_cpus.c b/kernel/arch/arm64/park_cpus.c
+index fc0f3f2..bd0466d 100644
+--- a/kernel/arch/arm64/park_cpus.c
++++ b/kernel/arch/arm64/park_cpus.c
+@@ -36,6 +36,40 @@ static unsigned long psci_smc(unsigned long fn, unsigned long a0, unsigned long
+ 	return x0;
+ }
+ 
++/*
++ * QTS has no CPU hotplug, so it still thinks parked cores are online and keeps sending them
++ * IPIs (reschedules for their per-CPU threads). Those are SGIs at the core's own
++ * redistributor: each core disables and clears all its SGIs/PPIs there before CPU_OFF.
++ */
++#define TS932PX_GICR_BASE	0xf0280000UL
++#define TS932PX_GICR_SIZE	0x200000UL
++static void __iomem *gicr;
++
++static void quiesce_own_redistributor(void)
++{
++	u64 aff = read_cpuid_mpidr() & MPIDR_HWID_BITMASK;
++	u32 want = (u32)(MPIDR_AFFINITY_LEVEL(aff, 3) << 24 | MPIDR_AFFINITY_LEVEL(aff, 2) << 16 |
++			 MPIDR_AFFINITY_LEVEL(aff, 1) << 8 | MPIDR_AFFINITY_LEVEL(aff, 0));
++	unsigned long off;
++
++	if (!gicr)
++		return;
++	for (off = 0; off < TS932PX_GICR_SIZE; off += 0x20000) {
++		u64 typer = readq_relaxed(gicr + off + 0x8);	/* GICR_TYPER */
++
++		if ((u32)(typer >> 32) == want) {
++			void __iomem *sgi = gicr + off + 0x10000;
++
++			writel_relaxed(~0U, sgi + 0x180);	/* GICR_ICENABLER0 */
++			writel_relaxed(~0U, sgi + 0x280);	/* GICR_ICPENDR0 */
++			wmb();
++			return;
++		}
++		if (typer & (1 << 4))			/* GICR_TYPER.Last */
++			return;
++	}
++}
++
+ static void park_this_cpu(void *unused)
+ {
+ 	local_irq_disable();
+@@ -46,6 +80,7 @@ static void park_this_cpu(void *unused)
+ 	 * the firmware's CPU_OFF loop. ICC_IGRPEN1_EL1 = s3_0_c12_c12_7.
+ 	 */
+ 	asm volatile("msr s3_0_c12_c12_7, xzr\n\tisb" ::: "memory");
++	quiesce_own_redistributor();
+ 	/* Its own timers raise PPIs that would wake it the same way: switch them off. */
+ 	asm volatile("msr cntv_ctl_el0, xzr\n\tmsr cntp_ctl_el0, xzr\n\tisb" ::: "memory");
+ 	parked_mpidr[smp_processor_id()] = read_cpuid_mpidr() & MPIDR_HWID_BITMASK;
+@@ -96,6 +131,7 @@ int kexec_park_secondary_cpus(void)
+ 		return 0;
+ 
+ 	kexec_quiesce_spis();
++	gicr = ioremap(TS932PX_GICR_BASE, TS932PX_GICR_SIZE);
+ 	memset(parked_mpidr, 0xff, sizeof(parked_mpidr));
+ 	smp_call_function(park_this_cpu, NULL, 0);
+ 
+-- 
+2.47.3
+

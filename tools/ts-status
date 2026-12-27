@@ -1,0 +1,105 @@
+#!/bin/sh
+# Health of every TS-932PX subsystem under our own kernel, one line each:
+#   <check> <ok|fail|info> <evidence>
+# Runs ON THE BOX (busybox sh), fed over SSH: ssh root@<nas> sh -s < ts-status
+# Read-only: reads sysfs/procfs/pstore only; no MMIO, no disk writes, no probing.
+# Expected hardware (all seen working by attempt 12): 4 CPUs, 7 SATA disks (6 SoC + bay 5),
+# al_eth SFP+ x2, RTL8125B x2, two external PCIe links (ASM1062, ASM1806), Etron xHCI.
+r() { echo "$1 $2 $3"; }
+cnt() { cat "$1" 2>/dev/null || echo 0; }
+
+on=$(cat /sys/devices/system/cpu/online)
+f=$(dmesg | grep -o 'failed to boot CPU[0-9] ([-0-9]*)' | tr '\n' ' ')
+[ "$on" = 0-3 ] && r cpus ok "online=$on" || r cpus fail "online=$on $f"
+
+n=0; for b in /sys/block/sd*; do [ -e "$b" ] && n=$((n + 1)); done
+[ $n -ge 7 ] && r disks ok "count=$n" || r disks fail "count=$n (expect 7)"
+for b in /sys/block/sd*; do
+  [ -e "$b" ] || continue; b=${b##*/}
+  ctl=$(readlink /sys/block/$b | grep -o '000[0-9]:[0-9a-f]*:[0-9a-f.]*' | tail -1)
+  r disk.$b info "ctl=$ctl sectors=$(cat /sys/block/$b/size)"
+done
+
+for d in /sys/class/net/eth*; do
+  [ -e "$d" ] || continue; n=${d##*/}; s=$d/statistics
+  drv=$(basename "$(readlink $d/device/driver)"); car=$(cnt $d/carrier); tx=$(cnt $s/tx_packets); rx=$(cnt $s/rx_packets)
+  irq=$(grep -E "[[:space:]]$n\$|@pci:$(basename "$(readlink $d/device)")\$" /proc/interrupts | awk '{s=0; for (i=2; i<=NF; i++) if ($i ~ /^[0-9]+$/) s+=$i; else break; t+=s} END {print t+0}')
+  ip=$(ip -4 -o addr show $n | grep -o 'inet [0-9.]*' | cut -d. -f4)
+  st=info; [ "$car" = 1 ] && { st=ok; { [ "$tx" -eq 0 ] || [ "$irq" -eq 0 ] || [ -z "$ip" ]; } && st=fail; }
+  r net.$n $st "drv=$drv carrier=$car speed=$(cnt $d/speed) tx=$tx rx=$rx irqs=$irq addr=.${ip:-none}"
+done
+
+# From sysfs, not dmesg: on a long uptime (or after a burst of zed ereports) the boot "link up" lines
+# leave the ring buffer and the check read as failed (M2 soak, 2026-12-11).
+for p in fb600000 fb700000; do
+  rp=$(ls -d /sys/devices/platform/soc/$p.pcie/pci*/*:00:00.0 2>/dev/null | head -1)
+  if [ -n "$rp" ] && ls -d "$rp"/*:01:00.0 >/dev/null 2>&1; then
+    r pcie.$p ok "$(cat "$rp/current_link_speed" 2>/dev/null) x$(cat "$rp/current_link_width" 2>/dev/null)"
+  else r pcie.$p fail "no device behind the root port"; fi
+done
+want="1b21:0625 1b21:1806 10ec:8125 1b6f:7052"
+for id in $want; do
+  v=${id%:*}; dv=${id#*:}; hits=0; bound=0
+  for d in /sys/bus/pci/devices/*; do
+    [ "$(cat $d/vendor)" = 0x$v ] && [ "$(cat $d/device)" = 0x$dv ] || continue
+    hits=$((hits + 1)); [ -e $d/driver ] && bound=$((bound + 1))
+  done
+  [ $hits -gt 0 ] && [ $bound -gt 0 ] && r pci.$id ok "devices=$hits bound=$bound" || r pci.$id fail "devices=$hits bound=$bound"
+done
+ls /sys/bus/usb/devices/ 2>/dev/null | grep -q '^usb' && r usb ok "$(ls /sys/bus/usb/devices | tr '\n' ' ')" || r usb fail "no usb buses"
+
+t=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null); t=$(( ${t:-0} / 1000 ))
+[ $t -gt 0 ] && [ $t -lt 85 ] && r temp.cpu ok "${t}C" || r temp.cpu fail "${t}C"
+for h in /sys/class/hwmon/*; do [ "$(cat $h/name)" = drivetemp ] && echo -n "$(( $(cat $h/temp1_input) / 1000 )) "; done > /tmp/dt.$$
+r temp.drives info "$(cat /tmp/dt.$$)C"; rm -f /tmp/dt.$$
+
+# Fan: the qnap-mcu hwmon (pwm1, fan1_input, temp1_input = MCU system sensor), driven by fand.
+# ok = the fan turns, PWM reads back, and fand updated its state in the last 60 s.
+mh=; for h in /sys/class/hwmon/*; do [ "$(cat $h/name)" = qnapmcu ] && mh=$h; done
+if [ -z "$mh" ]; then
+  r fans fail "no qnapmcu hwmon (MCU driver not bound)"
+else
+  rpm=$(cat $mh/fan1_input 2>/dev/null); pwm=$(cat $mh/pwm1 2>/dev/null); st=$(cat /run/fand.state 2>/dev/null)
+  sys=$(( $(cat $mh/temp1_input 2>/dev/null || echo 0) / 1000 ))
+  age=$(( $(cut -d. -f1 /proc/uptime) - $(echo "$st" | sed -n 's/^t=\([0-9]*\).*/\1/p' | grep . || echo -9999) ))
+  s=ok
+  { [ "${rpm:-0}" -gt 0 ] && [ -n "$pwm" ] && [ $age -le 60 ]; } || s=fail
+  echo "$st" | grep -q failsafe= && s=fail
+  r fans $s "rpm=${rpm:-?} pwm=${pwm:-?} sys=${sys}C fand_age=${age}s $(echo "$st" | grep -o 'failsafe=[^ ]*')"
+fi
+
+# Watchdog: PID 1 must really hold /dev/watchdog (review finding 4: grepping init's own log line
+# could not fail). The pretimeout path (SP805 interrupt -> panic -> kdump, kernel 0028) is checked
+# from the driver's registration line and the governor.
+w=$(readlink /proc/1/fd/3 2>/dev/null)
+gov=$(cat /sys/class/watchdog/watchdog0/pretimeout_governor 2>/dev/null)
+pt=$(dmesg | grep -o 'pretimeout interrupt [0-9]*' | tail -1)
+[ "$w" = /dev/watchdog ] && r watchdog ok "held by PID 1, timeout=$(cat /sys/class/watchdog/watchdog0/timeout 2>/dev/null)s ${pt:-no pretimeout irq} gov=${gov:-none}" ||
+  r watchdog fail "PID 1 fd 3 = ${w:-nothing}"
+lk="softlockup_panic=$(cat /proc/sys/kernel/softlockup_panic 2>/dev/null) hardlockup_panic=$(cat /proc/sys/kernel/hardlockup_panic 2>/dev/null) rcu_stall_panic=$(cat /proc/sys/kernel/panic_on_rcu_stall 2>/dev/null)"
+[ -n "$pt" ] && [ "$gov" = panic ] && r wedge ok "$lk" || r wedge info "pretimeout ${pt:-off} gov=${gov:-none} $lk"
+b=$(grep -ao 'kexec-shim.*' /sys/fs/pstore/pmsg-ramoops-0 2>/dev/null)
+[ -n "$b" ] && r shim ok "$(echo "$b" | grep -o 'el=[0-9a-f]*' | sed 's/el=0*/el=/') $(echo "$b" | grep -o 'aff0123=[0-9a-f]*')" || r shim fail "no breadcrumb"
+grep -q 'log disk: /dev/' /run/boot.log && r logdisk ok "$(grep -o 'boot count [0-9]*, log slot [0-9]*' /run/boot.log)" || r logdisk fail "not found"
+# A/B system (M1 step 2): which slot runs, the read-only root, the state partition, ZFS.
+if [ -s /run/ts-slot ]; then
+  sl=$(cat /run/ts-slot); ver=$(cat /usr/lib/ts932px/VERSION 2>/dev/null)
+  tr=; [ -e /run/ts-trial ] && tr=" trial"
+  grep -q ' /run/ts/lower erofs ro' /proc/mounts && grep -q '^overlay / overlay' /proc/mounts &&
+    r slot ok "slot=$sl$tr image=$ver" || r slot fail "slot=$sl$tr but the erofs/overlay root is not mounted"
+  grep -q ' /run/ts/state ext4 rw' /proc/mounts && r state ok "$(df -h /run/ts/state | awk 'NR==2 {print $3 "/" $2}')" || r state fail "state partition not mounted"
+  zv=$(zpool version 2>&1 | tr '\n' ' ')
+  [ -e /sys/module/zfs ] && echo "$zv" | grep -q '^zfs-[0-9]' && r zfs ok "$zv" || r zfs fail "module $(cat /sys/module/zfs/version 2>/dev/null || echo missing); zpool: $zv"
+  # kdump: the capture kernel must be loaded once ts-init's child has had time (finding 4)
+  kl=$(cat /sys/kernel/kexec_crash_loaded 2>/dev/null)
+  if [ "$kl" = 1 ]; then r kdump ok "capture kernel loaded ($(( $(cat /sys/kernel/kexec_crash_size) >> 20 )) MiB)"
+  elif [ "$(cut -d. -f1 /proc/uptime)" -lt 60 ]; then r kdump info "not loaded yet"
+  else r kdump fail "capture kernel not loaded"; fi
+  r health info "$(cat /run/ts-health.state 2>/dev/null || echo pending)"
+else
+  r slot info "initramfs only (no slot booted)"
+fi
+r kernel info "$(uname -r) up=$(cut -d' ' -f1 /proc/uptime)s"
+
+# NAS (pool imported, services): nas/status.d/zfs.sh, installed in the image by nas/install-nas.sh.
+[ -r /usr/lib/ts932px/status-zfs.sh ] && . /usr/lib/ts932px/status-zfs.sh

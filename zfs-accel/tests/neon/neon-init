@@ -1,0 +1,116 @@
+#!/bin/sh
+# zfs-accel NEON test VM init (ZTS rootfs, booted with root=/dev/sda init=/neon/neon-init nt.phase=<p>).
+# Phase "core": bench kstats without/with kfpu, raidz2 write/scrub/verify, 2-disk corruption repair,
+# cross-reads between the no-NEON and NEON module builds, raidz_test. Phase "zts": ZTS subset.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+B=/bin/busybox
+$B mount -t proc proc /proc; $B mount -t sysfs sys /sys; $B mount -t devtmpfs dev /dev 2>/dev/null
+mkdir -p /dev/pts /dev/shm; $B mount -t devpts devpts /dev/pts; $B mount -t tmpfs tmpfs /dev/shm; $B mount -t tmpfs tmpfs /run
+$B mount -o remount,rw /
+ln -sf /proc/self/fd /dev/fd; ln -sf /proc/self/fd/0 /dev/stdin; ln -sf /proc/self/fd/1 /dev/stdout; ln -sf /proc/self/fd/2 /dev/stderr
+$B hostname zts-vm; zgenhostid -f 0x2a5b3c4d 2>/dev/null
+PH=$(sed -n 's/.*nt\.phase=\([a-z]*\).*/\1/p' /proc/cmdline)
+KR=$(uname -r); L=/neon/$PH.log; : > $L
+D="/dev/sdb1 /dev/sdc1 /dev/sdd1 /dev/sde1 /dev/sdf1 /dev/sdg1"
+load() { # load <neon|noneon>
+  zpool export -a 2>/dev/null; rmmod zfs 2>/dev/null; rmmod spl 2>/dev/null
+  cp /neon/zfs-$1/*.ko /usr/lib/modules/$KR/extra/; depmod -a; modprobe zfs || echo "FATAL modprobe $1"
+  echo "=== module $1 loaded"
+}
+kst() { # kst <label>
+  echo "=== kstats ($1)"
+  for k in fletcher_4_bench vdev_raidz_bench chksum_bench; do echo "== $k"; tail -n +2 /proc/spl/kstat/zfs/$k; done
+  echo "== zfs_vdev_raidz_impl: $(cat /sys/module/zfs/parameters/zfs_vdev_raidz_impl)"
+  echo "== zfs_fletcher_4_impl: $(cat /sys/module/zfs/parameters/zfs_fletcher_4_impl)"
+  for p in /sys/module/zfs/parameters/*blake3* /sys/module/zfs/parameters/*sha256* /sys/module/zfs/parameters/*sha512* /sys/module/icp/parameters/*; do
+    [ -f "$p" ] && echo "== ${p##*/}: $(cat $p)"; done
+}
+mkdata() { # mkdata <tag> <MB per file>: files in three datasets (fletcher4, sha256, blake3), manifest
+  for ds in f4 s256 b3; do
+    for i in 1 2; do head -c $(( $2 * 1048576 )) /dev/urandom > /tank/$ds/$1-$i.bin; done
+    dd if=/dev/zero bs=1M count=8 2>/dev/null | tr '\0' 'z' > /tank/$ds/$1-z.txt
+  done
+  sync; (cd /tank && sha256sum */$1-*) > /neon/manifest-$1.txt; zpool sync tank
+}
+verify() { # verify <tag>...: export/import drops the ARC so reads come from disk
+  zpool export tank; zpool import -d /dev tank || echo "FATAL import"
+  for t in "$@"; do (cd /tank && sha256sum -c --quiet /neon/manifest-$t.txt) && echo "verify $t: OK" || echo "verify $t: MISMATCH"; done
+}
+scrub() { zpool scrub -w tank; zpool status -v tank | grep -E 'scan:|errors:|ONLINE|DEGRADED|FAULT|CKSUM' ; }
+{
+echo "=== start $(date -u +%FT%TZ) kernel $KR phase $PH cpu: $(grep -m1 Features /proc/cpuinfo)"
+if [ "$PH" = core ]; then
+  load noneon; kst "no kfpu: as the box runs today"
+  zpool create -f -o ashift=12 -O compression=off tank raidz2 $D || echo "FATAL create"
+  zfs create -o checksum=fletcher4 tank/f4; zfs create -o checksum=sha256 tank/s256; zfs create -o checksum=blake3 tank/b3
+  t0=$(date +%s); mkdata A 24; echo "write A (no-NEON build): $(( $(date +%s) - t0 ))s"
+  verify A; scrub
+  load neon; kst "kfpu enabled by 0034"
+  verify A; scrub
+  t0=$(date +%s); mkdata B 24; echo "write B (NEON build): $(( $(date +%s) - t0 ))s"
+  verify A B; scrub
+  echo "=== corrupt 2 of 6 disks (sdb1, sdc1): 64 MiB of random bytes at 8 MiB, same and different offsets"
+  zpool export tank
+  dd if=/dev/urandom of=/dev/sdb1 bs=1M seek=8 count=64 conv=notrunc,fsync 2>&1 | tail -1
+  dd if=/dev/urandom of=/dev/sdc1 bs=1M seek=8 count=64 conv=notrunc,fsync 2>&1 | tail -1
+  dd if=/dev/urandom of=/dev/sdc1 bs=1M seek=100 count=32 conv=notrunc,fsync 2>&1 | tail -1
+  zpool import -d /dev tank; echo "-- reads before scrub (rec_pq path):"
+  (cd /tank && sha256sum -c --quiet /neon/manifest-A.txt /neon/manifest-B.txt) && echo "verify A B under damage: OK" || echo "verify A B under damage: MISMATCH"
+  zpool status -v tank | grep -E 'errors:|sd[b-g]1'
+  echo "-- scrub (NEON):"; scrub; zpool clear tank; echo "-- second scrub:"; scrub
+  verify A B
+  echo "=== reverse cross-check: no-NEON build reads data written and repaired by the NEON build"
+  load noneon; verify A B; scrub
+  echo "=== degraded: sdb1 and sdc1 zeroed whole (two-disk reconstruction with NEON)"
+  load neon; zpool export tank
+  dd if=/dev/zero of=/dev/sdb1 bs=1M count=200 conv=notrunc,fsync 2>&1 | tail -1
+  dd if=/dev/zero of=/dev/sdc1 bs=1M count=200 conv=notrunc,fsync 2>&1 | tail -1
+  zpool import -d /dev tank; zpool status tank | grep -E 'state:|sd[b-g]1'
+  (cd /tank && sha256sum -c --quiet /neon/manifest-A.txt /neon/manifest-B.txt) && echo "verify A B with 2 disks wiped: OK" || echo "verify A B with 2 disks wiped: MISMATCH"
+  scrub; zpool clear tank; scrub; verify A B
+  zpool destroy tank
+  echo "=== raidz_test (userspace; checks every impl against the reference)"
+  t0=$(date +%s); raidz_test -v > /neon/raidz_test.out 2>&1; echo "raidz_test rc=$? $(( $(date +%s) - t0 ))s"; tail -25 /neon/raidz_test.out
+fi
+if [ "$PH" = forced ]; then
+  # Force each NEON implementation (instead of TCG's "fastest" pick) so every kernel NEON path
+  # runs: generation, 2-disk rec_pq on damaged reads, full 2-disk reconstruction, scrub repair.
+  load neon; P=/sys/module/zfs/parameters
+  for pair in "aarch64_neon aarch64_neon armv8-ce sse2" "aarch64_neonx2 aarch64_neon neon sse41"; do
+    set -- $pair
+    echo $1 > $P/zfs_vdev_raidz_impl; echo $2 > $P/zfs_fletcher_4_impl; echo $3 > $P/zfs_sha256_impl; echo $4 > $P/zfs_blake3_impl
+    echo "=== forced: raidz $(cat $P/zfs_vdev_raidz_impl) | fletcher $(cat $P/zfs_fletcher_4_impl) | sha256 $(cat $P/zfs_sha256_impl) | blake3 $(cat $P/zfs_blake3_impl)"
+    zpool create -f -o ashift=12 -O compression=off tank raidz2 $D || echo "FATAL create"
+    zfs create -o checksum=fletcher4 tank/f4; zfs create -o checksum=sha256 tank/s256; zfs create -o checksum=blake3 tank/b3
+    mkdata F$1 24; verify F$1; scrub
+    zpool export tank
+    dd if=/dev/urandom of=/dev/sdd1 bs=1M seek=8 count=64 conv=notrunc,fsync 2>/dev/null
+    dd if=/dev/urandom of=/dev/sdg1 bs=1M seek=8 count=64 conv=notrunc,fsync 2>/dev/null
+    zpool import -d /dev tank
+    (cd /tank && sha256sum -c --quiet /neon/manifest-F$1.txt) && echo "verify under 2-disk damage: OK" || echo "verify under 2-disk damage: MISMATCH"
+    scrub; zpool clear tank; scrub
+    zpool export tank
+    dd if=/dev/zero of=/dev/sde1 bs=1M count=200 conv=notrunc,fsync 2>/dev/null
+    dd if=/dev/zero of=/dev/sdf1 bs=1M count=200 conv=notrunc,fsync 2>/dev/null
+    zpool import -d /dev tank
+    (cd /tank && sha256sum -c --quiet /neon/manifest-F$1.txt) && echo "verify with 2 disks wiped: OK" || echo "verify with 2 disks wiped: MISMATCH"
+    scrub; zpool clear tank; scrub; verify F$1
+    zpool destroy tank
+  done
+  echo "=== cross-check: pool written with forced NEON, read and scrubbed by the no-NEON build"
+  echo aarch64_neon > $P/zfs_vdev_raidz_impl; echo aarch64_neon > $P/zfs_fletcher_4_impl; echo armv8-ce > $P/zfs_sha256_impl; echo sse2 > $P/zfs_blake3_impl
+  zpool create -f -o ashift=12 -O compression=off tank raidz2 $D
+  zfs create -o checksum=fletcher4 tank/f4; zfs create -o checksum=sha256 tank/s256; zfs create -o checksum=blake3 tank/b3
+  mkdata X 24
+  load noneon; verify X; scrub; zpool destroy tank
+fi
+if [ "$PH" = zts ]; then
+  load neon; echo "raidz impl: $(cat /sys/module/zfs/parameters/zfs_vdev_raidz_impl)"
+  echo "fletcher: $(cat /sys/module/zfs/parameters/zfs_fletcher_4_impl)"
+  rm -rf /var/tmp/test_results /var/tmp/file-vdev* 2>/dev/null
+  setpriv --reuid 1000 --regid 1000 --init-groups env HOME=/home/zts USER=zts PATH=/usr/bin:/usr/sbin \
+    /usr/share/zfs/zfs-tests.sh -v -r /neon/neon.run -I 1 2>&1 | grep -vE '^\s*$'
+fi
+echo "=== end $(date -u +%FT%TZ)"
+} > $L 2>&1
+sync; echo o > /proc/sysrq-trigger

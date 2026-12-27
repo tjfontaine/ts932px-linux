@@ -1,0 +1,56 @@
+From 590034ace25ca66e5289e79822eb21aba4ba1757 Mon Sep 17 00:00:00 2001
+From: House Agent <house-agent@localhost>
+Date: Wed, 9 Dec 2026 02:49:12 -0800
+Subject: [PATCH 2/2] arm64: smp: arm64_crash_cpu_off=0 parks secondaries
+ instead of CPU_OFF
+
+When stopping CPUs for a crash kernel, arm64 powers the secondaries off
+with PSCI CPU_OFF. On the Alpine V2 firmware a powered-off core whose
+redistributor still has an SGI or PPI pending can be woken (seen from QTS
+4.2 in kexec-mod), and it would re-enter the crashed kernel while the
+capture kernel runs. arm64_crash_cpu_off=0 leaves them in cpu_park_loop()
+with interrupts masked instead; the capture kernel boots with nr_cpus=1
+and never needs them. Default unchanged.
+---
+ arch/arm64/kernel/smp.c | 18 +++++++++++++++++-
+ 1 file changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/kernel/smp.c b/arch/arm64/kernel/smp.c
+index a61dc3016..c144c286c 100644
+--- a/arch/arm64/kernel/smp.c
++++ b/arch/arm64/kernel/smp.c
+@@ -81,6 +81,22 @@ static bool percpu_ipi_descs __ro_after_init;
+ 
+ static bool crash_stop;
+ 
++/*
++ * Power secondary CPUs off (PSCI CPU_OFF) when stopping them for a crash
++ * kernel (the default), or park them (arm64_crash_cpu_off=0)? On the Alpine V2
++ * firmware a powered-off core whose redistributor still has an SGI/PPI
++ * pending can be woken, and it then re-enters the crashed kernel through its
++ * old warm-boot entry while the capture kernel runs. Parked cores spin with
++ * interrupts masked in the crashed kernel's memory, which kdump leaves
++ * untouched; a capture kernel booted with nr_cpus=1 never needs them.
++ */
++static bool crash_cpu_off = true;
++static int __init arm64_crash_cpu_off_setup(char *s)
++{
++	return kstrtobool(s, &crash_cpu_off) == 0;
++}
++__setup("arm64_crash_cpu_off=", arm64_crash_cpu_off_setup);
++
+ static void ipi_setup(int cpu);
+ 
+ #ifdef CONFIG_HOTPLUG_CPU
+@@ -917,7 +933,7 @@ void __noreturn arm64_nmi_cpu_stop(struct pt_regs *regs, bool die_on_crash)
+ 
+ 	sdei_mask_local_cpu();
+ 
+-	if (crash && die_on_crash)
++	if (crash && die_on_crash && crash_cpu_off)
+ 		__cpu_try_die(cpu);
+ 
+ 	/* just in case */
+-- 
+2.47.3
+

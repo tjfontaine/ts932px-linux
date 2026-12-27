@@ -1,0 +1,23 @@
+#!/bin/sh
+# zfs-accel ZTS VM init: runs the encryption subset of the ZFS test suite as user zts.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+B=/bin/busybox
+$B mount -t proc proc /proc; $B mount -t sysfs sys /sys; $B mount -t devtmpfs dev /dev
+mkdir -p /dev/pts /dev/shm; $B mount -t devpts devpts /dev/pts; $B mount -t tmpfs tmpfs /dev/shm; $B mount -t tmpfs tmpfs /run
+$B mount -o remount,rw /
+$B hostname zts-vm; zgenhostid -f 2>/dev/null
+L=/zts/zts.log; : > $L
+{
+echo "=== ZTS start $(date -u +%FT%TZ) kernel $(uname -r)"
+modprobe zfs || echo "FATAL modprobe"
+grep -q ' zio_crypt_aead_create' /proc/kallsyms && echo "backend: kernel crypto API" || echo "backend: ICP"
+grep -A1 -E '^name +: gcm\(aes\)' /proc/crypto
+rm -rf /var/tmp/test_results
+setpriv --reuid 1000 --regid 1000 --init-groups env HOME=/home/zts USER=zts PATH=/usr/bin:/usr/sbin \
+  /usr/share/zfs/zfs-tests.sh -v -r /zts/zfs-accel.run -I 1 2>&1
+echo "=== ZTS end $(date -u +%FT%TZ)"
+grep -cE 'zfs_crypt|aead' /proc/kallsyms
+} > $L 2>&1
+cp -a /var/tmp/test_results /zts/ 2>/dev/null
+sync
+echo o > /proc/sysrq-trigger

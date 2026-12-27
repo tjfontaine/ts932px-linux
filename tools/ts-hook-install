@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# ts-hook-install: put the QTS auto-jump hook on the box's md9 from the build host (design: plan doc
+# "QTS auto-jump hook: design for TJ"; TJ's go 2026-12-09, queue item 05a50c6f). The box must be
+# in QTS. Writes only /mnt/HDA_ROOT/ts932px/ and one line of /mnt/HDA_ROOT/.config/crontab (md9).
+#   ts-hook-install files <image-dir>   copy qts-hook.sh, ts-slot and kx/ (kexec bits from the image's
+#                                       stage); no crontab line (for DRY_RUN=1 tests by hand)
+#   ts-hook-install enable              back up the crontab (the build host + md9), append the line
+#   ts-hook-install disable             remove the line (files stay)
+#   ts-hook-install status              line present?, files, nojump, jumps, last log lines
+# Addresses come from /var/lib/house-agent/qnap/hosts.env (NAS=...).
+set -euo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd); Q=$HERE/..
+. /var/lib/house-agent/qnap/hosts.env
+H=/mnt/HDA_ROOT/ts932px
+CT=/mnt/HDA_ROOT/.config/crontab
+LINE='* * * * * /bin/sh /mnt/HDA_ROOT/ts932px/qts-hook.sh >/dev/null 2>&1 # ts932px-autojump'
+BK=/var/lib/house-agent/qnap/qts-crontab
+qts() { timeout 120 ssh -o BatchMode=yes -o ConnectTimeout=5 admin@"$NAS" "$@"; }
+put() { qts "cat > '$2.tmp' && mv '$2.tmp' '$2'" < "$1"; }
+
+qts 'uname -r' | grep -qx 4.2.8 || { echo "the box is not in QTS (kernel 4.2.8)" >&2; exit 1; }
+case "${1:-}" in
+  files)
+    S=${2:?image dir}/stage
+    for f in kexec kexec_mod.ko kexec_mod_arm64.ko jump.sh; do [ -s "$S/$f" ] || { echo "missing $S/$f" >&2; exit 1; }; done
+    qts "mkdir -p $H/kx"
+    put "$Q/qts-hook/qts-hook.sh" $H/qts-hook.sh
+    put "$Q/common/ts-slot" $H/ts-slot
+    for f in kexec kexec_mod.ko kexec_mod_arm64.ko jump.sh; do put "$S/$f" $H/kx/$f; done
+    qts "chmod 755 $H/kx/kexec; cd $H && md5sum qts-hook.sh ts-slot kx/*" > /tmp/ts-hook-remote.md5
+    (cd "$Q" && md5sum qts-hook/qts-hook.sh common/ts-slot | sed 's#qts-hook/##; s#common/##'; cd "$S" && for f in kexec kexec_mod.ko kexec_mod_arm64.ko jump.sh; do echo "$(md5sum < $f | cut -d' ' -f1)  kx/$f"; done) > /tmp/ts-hook-local.md5
+    diff <(sort /tmp/ts-hook-local.md5) <(sort /tmp/ts-hook-remote.md5) && echo "files on md9 match ($(cat ${2}/stage/VERSION))"
+    ;;
+  enable)
+    qts "test -s $H/qts-hook.sh && test -s $H/kx/kexec" || { echo "run 'files' first" >&2; exit 1; }
+    mkdir -p "$BK"; ts=$(date -u +%Y%m%dT%H%M%SZ)
+    qts "cat $CT" > "$BK/crontab.$ts"; [ -s "$BK/crontab.$ts" ] || { echo "empty crontab backup" >&2; exit 1; }
+    qts "test -e $H/crontab.orig || cp -p $CT $H/crontab.orig; cp -p $CT $H/crontab.$ts"
+    if qts "grep -q ts932px-autojump $CT"; then echo "line already present"
+    else qts "echo '$LINE' >> $CT"; echo "line appended (backup $BK/crontab.$ts and md9 $H/crontab.$ts)"; fi
+    # The running crond reads a copy (/tmp/cron/crontabs/admin); `crond.sh reload` (what QTS runs
+    # after its own edits) installs the file again with crontab(1). `restart` does not (found on the
+    # box 2026-12-10). At boot crond.sh links the copy to /etc/config/crontab, so the line survives.
+    qts "/etc/init.d/crond.sh reload >/dev/null 2>&1; pidof crond"
+    qts "grep ts932px-autojump $CT /tmp/cron/crontabs/admin"
+    ;;
+  disable)
+    qts "sed -i '/ts932px-autojump/d' $CT; /etc/init.d/crond.sh reload >/dev/null 2>&1; grep -c ts932px-autojump $CT /tmp/cron/crontabs/admin || true"
+    ;;
+  status)
+    qts "grep ts932px-autojump $CT || echo 'no crontab line'; ls -l $H $H/kx; for f in nojump jumps; do test -e $H/\$f && echo \"\$f: \$(cat $H/\$f)\"; done; tail -5 $H/hook.log 2>/dev/null; ls -l /tmp/ts932px-hook.done 2>/dev/null"
+    ;;
+  *) sed -n '2,12p' "$0"; exit 2 ;;
+esac

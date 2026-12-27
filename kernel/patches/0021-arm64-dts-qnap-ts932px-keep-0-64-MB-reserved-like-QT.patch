@@ -1,0 +1,35 @@
+From b81aa8a0344e94e29ae195d7ce4b0617d92fa7b6 Mon Sep 17 00:00:00 2001
+From: House Agent <house-agent@localhost>
+Date: Tue, 8 Dec 2026 05:52:14 -0800
+Subject: [PATCH] arm64: dts: qnap-ts932px: keep 0-64 MB reserved like QTS
+
+QTS 4.2 drops RAM below its 64 MB load base, so 1-64 MB has never been
+used by a kernel on this board; reserve it (no-map) until a boot shows
+it holds no boot-loader or secure-firmware state.
+---
+ arch/arm64/boot/dts/amazon/qnap-ts932px.dts | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/amazon/qnap-ts932px.dts b/arch/arm64/boot/dts/amazon/qnap-ts932px.dts
+index cfe6d9089..f00adfed8 100644
+--- a/arch/arm64/boot/dts/amazon/qnap-ts932px.dts
++++ b/arch/arm64/boot/dts/amazon/qnap-ts932px.dts
+@@ -140,10 +140,13 @@ reserved-memory {
+ 
+ 		/*
+ 		 * Secure monitor firmware lives in the lowest 1 MB (vendor DT:
+-		 * /memreserve/ 0x0 0x100000).
++		 * /memreserve/ 0x0 0x100000). QTS (4.2) never uses RAM below its
++		 * load base at 64 MB, so nothing has ever shown 1-64 MB is free of
++		 * boot-loader or firmware state. Keep all of it out of the kernel's
++		 * hands (64 MB of 16 GB) until a boot proves it safe.
+ 		 */
+ 		firmware@0 {
+-			reg = <0x0 0x0 0x0 0x100000>;
++			reg = <0x0 0x0 0x0 0x4000000>;
+ 			no-map;
+ 		};
+ 
+-- 
+2.47.3
+

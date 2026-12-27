@@ -1,0 +1,31 @@
+From 34ab2042918b4d0f9a13270f31aef9b982292055 Mon Sep 17 00:00:00 2001
+From: Timothy J Fontaine <tjfontaine@atxconsulting.com>
+Date: Tue, 8 Dec 2026 09:45:49 -0800
+Subject: [PATCH] kexec: arm64: mask GICv3 group 1 on each core before CPU_OFF
+ (a parked core was found ON after the jump)
+
+---
+ kernel/arch/arm64/park_cpus.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/kernel/arch/arm64/park_cpus.c b/kernel/arch/arm64/park_cpus.c
+index f7588f0..930ea43 100644
+--- a/kernel/arch/arm64/park_cpus.c
++++ b/kernel/arch/arm64/park_cpus.c
+@@ -38,6 +38,13 @@ static unsigned long psci_smc(unsigned long fn, unsigned long a0, unsigned long
+ static void park_this_cpu(void *unused)
+ {
+ 	local_irq_disable();
++	/*
++	 * Turn off this core's GICv3 group 1 interrupts first. On the TS-932PX one parked core
++	 * per jump was later found ON (AFFINITY_INFO 0) before the new kernel ever called CPU_ON,
++	 * so its CPU_ON failed with ALREADY_ON: a pending interrupt most likely woke it out of
++	 * the firmware's CPU_OFF loop. ICC_IGRPEN1_EL1 = s3_0_c12_c12_7.
++	 */
++	asm volatile("msr s3_0_c12_c12_7, xzr\n\tisb" ::: "memory");
+ 	parked_mpidr[smp_processor_id()] = read_cpuid_mpidr() & MPIDR_HWID_BITMASK;
+ 	smp_wmb();
+ 	psci_smc(PSCI_FN_CPU_OFF, 0, 0, 0);
+-- 
+2.47.3
+

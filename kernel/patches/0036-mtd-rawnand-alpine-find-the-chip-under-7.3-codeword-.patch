@@ -1,0 +1,158 @@
+From 22030318370174f4221f8ed1aa89957ab257b2dd Mon Sep 17 00:00:00 2001
+From: Timothy J Fontaine <tjfontaine@atxconsulting.com>
+Date: Sat, 12 Dec 2026 10:11:57 -0800
+Subject: [PATCH] mtd: rawnand: alpine: find the chip under 7.3 (codeword size,
+ FIFO copy, no SET_FEATURES)
+
+The 7.3 port of al_nand did not find the TS-932PX's Micron MT29F4G08ABBDAH4
+("No NAND device found"). Four differences from QTS 4.2's driver, all on the
+path nand_scan() takes before the chip is known:
+
+- read_buff used chip->ecc.size as the codeword size, which the 7.3 core
+  leaves 0 until attach_chip. QTS sets nand->cw_size = 512 << messageSize
+  before nand_scan_ident; do the same (write_buff falls back to it too).
+- The data buffer is a FIFO behind an MMIO window. 7.3's arm64 memcpy
+  copies 4..7 bytes with two overlapping 32-bit loads, so a 4-byte ID read
+  popped the FIFO twice and returned 0xbad0add0 after a bus stall. Copy in
+  single 32-bit accesses (bytes for a tail), each word once.
+- The 7.3 Micron code probes on-die ECC with SET_FEATURES. write_buff leaves
+  TX enabled until a PAGEPROG, so every read after it timed out and the
+  probe read the chip as "on-die ECC forced". QTS's core never sent
+  SET/GET_FEATURES; refuse them (nand_get_set_features_notsupp).
+- The controller keeps TX/WP across a driver reload; start from the
+  post-PAGEPROG idle state (WP on, TX off).
+
+Tested read-only on the TS-932PX: ID 0x2c/0xac, 5 partitions, in-memory
+BBT, 0 ECC failures; both kernel slots and rootfs2(2) hash-identical to
+dumps taken under QTS. The write path is untested.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/mtd/nand/raw/alpine/al_nand_main.c | 61 ++++++++++++++++++++--
+ 1 file changed, 56 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/mtd/nand/raw/alpine/al_nand_main.c b/drivers/mtd/nand/raw/alpine/al_nand_main.c
+index 73fdfe508..e17046675 100644
+--- a/drivers/mtd/nand/raw/alpine/al_nand_main.c
++++ b/drivers/mtd/nand/raw/alpine/al_nand_main.c
+@@ -24,6 +24,7 @@
+  * - use correct ECC size and not entire OOB
+  */
+ 
++#include <linux/unaligned.h>
+ #include <linux/clk.h>
+ #include <linux/init.h>
+ #include <linux/module.h>
+@@ -281,6 +282,34 @@ static int nand_dev_ready(struct nand_chip *chip)
+ 	return is_ready;
+ }
+ 
++/*
++ * The data buffer is a FIFO behind an MMIO window: every read pops data and a
++ * read from an empty FIFO stalls the bus and returns 0xbad0add0. memcpy() must
++ * not touch it: 7.3's arm64 memcpy copies 4..7 bytes with two overlapping
++ * 32-bit loads (src and src+len-4), which pops the FIFO twice for a 4-byte ID
++ * read (QTS 4.2's memcpy did one load). Copy in 32-bit accesses, each word
++ * once, with byte accesses for a tail.
++ */
++static void al_nand_fifo_read(uint8_t *buf, void __iomem *fifo, uint32_t len)
++{
++	uint32_t i, words = len / 4;
++
++	for (i = 0; i < words; i++)
++		put_unaligned(readl(fifo + 4 * i), (u32 *)(buf + 4 * i));
++	for (i = words * 4; i < len; i++)
++		buf[i] = readb(fifo + i);
++}
++
++static void al_nand_fifo_write(void __iomem *fifo, const uint8_t *buf, uint32_t len)
++{
++	uint32_t i, words = len / 4;
++
++	for (i = 0; i < words; i++)
++		writel(get_unaligned((const u32 *)(buf + 4 * i)), fifo + 4 * i);
++	for (i = words * 4; i < len; i++)
++		writeb(buf[i], fifo + i);
++}
++
+ /*
+  * read len bytes from the nand device.
+  */
+@@ -294,7 +323,13 @@ static void nand_read_buff(struct nand_chip *chip, uint8_t *buf, int len)
+ 
+ 	dev_dbg(&nand->pdev->dev, "nand_read_buff: read len = %d\n", len);
+ 
+-	cw_size = chip->ecc.size;
++	/*
++	 * As QTS's 4.2 driver (nand->cw_size): reads always use the codeword size from the PBS
++	 * properties, 512 << messageSize. The 7.3 port used chip->ecc.size, which is 0 until
++	 * nand_scan() reaches attach_chip, so the ID and ONFI reads ran with a codeword size of
++	 * 0 and the chip was not found; after attach_chip it would be the page size.
++	 */
++	cw_size = 512 << nand->ecc_config.messageSize;
+ 
+ 	BUG_ON(len & 3);
+ 	BUG_ON(nand->cache_pos != -1);
+@@ -314,7 +349,7 @@ static void nand_read_buff(struct nand_chip *chip, uint8_t *buf, int len)
+ 		intr_status = wait_for_irq(nand, AL_NAND_INTR_STATUS_BUF_RDRDY);
+ 
+ 		data_buff = al_nand_data_buff_base_get(&nand->nand_obj);
+-		memcpy(buf, data_buff, cw_size);
++		al_nand_fifo_read(buf, data_buff, cw_size);
+ 		buf += cw_size;
+ 		len -= cw_size;
+ 	}
+@@ -352,9 +387,9 @@ static uint8_t nand_read_byte_from_fifo(struct nand_chip *chip)
+  */
+ static void nand_write_buff(struct nand_chip *chip, const uint8_t *buf, int len)
+ {
+-	uint32_t cw_size = chip->ecc.size;
+-	uint32_t cw_count;
+ 	struct nand_data *nand = nand_get_controller_data(chip);
++	uint32_t cw_size = chip->ecc.size ? chip->ecc.size : 512 << nand->ecc_config.messageSize;
++	uint32_t cw_count;
+ 	void __iomem *data_buff;
+ 
+ 	dev_dbg(&nand->pdev->dev, "nand_write_buff: len = %d start: 0x%x%x%x\n",
+@@ -380,7 +415,7 @@ static void nand_write_buff(struct nand_chip *chip, const uint8_t *buf, int len)
+ 		wait_for_irq(nand, AL_NAND_INTR_STATUS_BUF_WRRDY);
+ 
+ 		data_buff = al_nand_data_buff_base_get(&nand->nand_obj);
+-		memcpy(data_buff, buf, cw_size);
++		al_nand_fifo_write(data_buff, buf, cw_size);
+ 
+ 		buf += cw_size;
+ 		len -= cw_size;
+@@ -887,6 +922,14 @@ static int al_nand_probe(struct platform_device *pdev)
+ 		goto err;
+ 	}
+ 
++	/*
++	 * Start from the idle state nand_cmd_ctrl() leaves after a PAGEPROG:
++	 * write protect on, TX off. The controller keeps both across a driver
++	 * reload, and with TX left on every read times out.
++	 */
++	al_nand_wp_set_enable(&nand_dat->nand_obj, 1);
++	al_nand_tx_set_enable(&nand_dat->nand_obj, 0);
++
+ 	nand_dat->irq = platform_get_irq(pdev, 0);
+ 	if (nand_dat->irq < 0) {
+ 		pr_err("%s: no irq defined\n", __func__);
+@@ -910,6 +953,14 @@ static int al_nand_probe(struct platform_device *pdev)
+ 	nand->legacy.dev_ready = nand_dev_ready;
+ 	nand->legacy.write_buf = nand_write_buff;
+ 	nand->legacy.select_chip = nand_dev_select;
++	/*
++	 * No SET/GET_FEATURES, as QTS 4.2 (whose core never sent them): the 7.3
++	 * Micron code probes on-die ECC with SET_FEATURES, and this controller's
++	 * write_buf leaves TX enabled until a PAGEPROG, so the reads after it time
++	 * out and the probe misreads the chip as "on-die ECC forced".
++	 */
++	nand->legacy.set_features = nand_get_set_features_notsupp;
++	nand->legacy.get_features = nand_get_set_features_notsupp;
+ 
+ 	if (0 != al_nand_properties_decode(
+ 					pbs_base,
+-- 
+2.47.3
+

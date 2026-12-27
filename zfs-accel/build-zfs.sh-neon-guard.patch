@@ -1,0 +1,25 @@
+--- a/services/qnap-linux/image/build-zfs.sh
++++ b/services/qnap-linux/image/build-zfs.sh
+@@ -12,6 +12,8 @@
+ # built with kernel/patches/0031-crypto-export-*.patch; without it the build stops here rather
+ # than silently falling back to the ICP. ZFS_KCAPI=0 builds the stock modules. Needs autoconf,
+ # automake and libtool (configure is regenerated). See ../zfs-accel/README.md.
++# NEON: the build also stops if configure cannot use kernel_neon_begin/end (kernel patch 0034);
++# ZFS_NEON=0 skips that check.
+ set -euo pipefail
+ HERE=$(cd "$(dirname "$0")" && pwd)
+ ZFS_KCAPI=${ZFS_KCAPI:-1}
+@@ -56,6 +58,13 @@
+   echo "kernel crypto API backend not selected: is the kernel built with the crypto export patch?" >&2
+   exit 1
+ fi
++# arm64 SIMD (fletcher_4 and raidz parity in NEON, SHA-256 with ARMv8 CE, BLAKE3): needs a kernel
++# built with kernel/patches/0034-arm64-fpsimd-export-*.patch; without it ZFS silently runs scalar.
++if [ "${ZFS_NEON:-1}" = 1 ] && ! grep -q '^#define HAVE_KERNEL_NEON 1' zfs_config.h; then
++  grep -A2 'kernel_neon' "$OUT/configure.log" >&2 || true
++  echo "kernel_neon_begin/end not usable: is the kernel built with the NEON export patch (0034)?" >&2
++  exit 1
++fi
+ make -s -j"$(nproc)" > "$OUT/make.log" 2>&1 || { grep -iE 'error' "$OUT/make.log" | head -30 >&2; exit 1; }
+ rm -rf "$OUT/modules"; mkdir -p "$OUT/modules"
+ find module -name '*.ko' -exec cp {} "$OUT/modules/" \;

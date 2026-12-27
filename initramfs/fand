@@ -1,0 +1,80 @@
+#!/bin/sh
+# fand: temperature-driven fan policy for the TS-932PX under our kernel (busybox sh).
+# The fan is the QNAP MCU's fan 0, through the qnap-mcu hwmon driver (pwm1, fan1_input,
+# temp1_input = the MCU's system sensor); the driver sets PWM 255 at probe.
+#
+# Policy, modelled on QTS 4.2.8's /etc/config/qfan.conf (smart mode: low/mid/high PWM
+# 60/150/255; system 40-54 C; CPU high 75 C; HDD high 55 C), each source a straight line
+# from PWM 60 to 255, and the fan follows the highest:
+#   system (MCU)   40 C -> 60   54 C -> 255   (QTS's range)
+#   CPU            65 C -> 60   75 C -> 255   (QTS's CPU high point)
+#   hottest drive  40 C -> 60   50 C -> 255   (tighter than QTS's 55: old disks)
+# Never below 60 (QTS's low PWM). Up at once, down by at most 15 per step (no hunting).
+# Fail-safe: any sensor missing or unreadable, or the fan reading 0 RPM, means PWM 255.
+# State for ts-status in /run/fand.state; changes logged to /run/fand.log and the kernel log.
+#
+#   fand [interval_s]       default 10
+set -u
+IV=${1:-10}
+FLOOR=60; MAX=255; DOWNSTEP=15
+EXPECT_DRIVES=${FAND_DRIVES:-7}
+up() { cut -d. -f1 /proc/uptime; }
+log() { m="fand: $*"; echo "[$(up)] $m" >> /run/fand.log; echo "$m" > /dev/kmsg 2>/dev/null; }
+
+# ramp <temp> <lo> <hi>: PWM on the line lo->FLOOR, hi->MAX (clamped)
+ramp() {
+  t=$1; lo=$2; hi=$3
+  if [ "$t" -le "$lo" ]; then echo $FLOOR
+  elif [ "$t" -ge "$hi" ]; then echo $MAX
+  else echo $(( FLOOR + (t - lo) * (MAX - FLOOR) / (hi - lo) )); fi
+}
+
+mcu() { for h in /sys/class/hwmon/hwmon*; do [ "$(cat $h/name 2>/dev/null)" = qnapmcu ] && { echo $h; return; }; done; }
+
+i=0; H=$(mcu)
+while [ -z "$H" ] && [ $i -lt 60 ]; do sleep 1; i=$((i + 1)); H=$(mcu); done
+[ -n "$H" ] || { log "no qnapmcu hwmon after 60 s; fan stays where the MCU has it"; exit 1; }
+log "started (hwmon ${H##*/}, interval ${IV}s, pwm now $(cat $H/pwm1 2>/dev/null))"
+
+cur=$(cat $H/pwm1 2>/dev/null || echo $MAX); stall=0; last_why=
+while :; do
+  why=
+  s=$(cat $H/temp1_input 2>/dev/null); s=${s:+$((s / 1000))}
+  c=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null); c=${c:+$((c / 1000))}
+  d=-1; nd=0
+  for h in /sys/class/hwmon/hwmon*; do
+    [ "$(cat $h/name 2>/dev/null)" = drivetemp ] || continue
+    v=$(cat $h/temp1_input 2>/dev/null) || { why="drive read failed (${h##*/})"; continue; }
+    v=$((v / 1000)); nd=$((nd + 1)); [ $v -gt $d ] && d=$v
+  done
+  [ -n "$s" ] || why="no system temp"
+  [ -n "$c" ] || why="no cpu temp"
+  [ $nd -ge $EXPECT_DRIVES ] || why="${why:-$nd of $EXPECT_DRIVES drive temps}"
+
+  if [ -n "$why" ]; then
+    want=$MAX
+  else
+    want=$(ramp $s 40 54)
+    p=$(ramp $c 65 75); [ $p -gt $want ] && want=$p
+    p=$(ramp $d 40 50); [ $p -gt $want ] && want=$p
+  fi
+  rpm=$(cat $H/fan1_input 2>/dev/null || echo 0)
+  if [ "$rpm" -eq 0 ]; then stall=$((stall + 1)); else stall=0; fi
+  [ $stall -ge 3 ] && { want=$MAX; why="fan reads 0 RPM"; }
+
+  # up at once; down gently
+  if [ $want -ge $cur ]; then new=$want; else new=$(( cur - DOWNSTEP )); [ $new -lt $want ] && new=$want; fi
+  if [ $new -ne $cur ] || [ "$(cat $H/pwm1 2>/dev/null)" != "$new" ]; then
+    if echo $new > $H/pwm1 2>/dev/null; then
+      [ $(( new - cur )) -ge 20 ] || [ $(( cur - new )) -ge 20 ] || [ $new -eq $MAX ] || [ $new -eq $FLOOR ] &&
+        log "pwm $cur -> $new (sys ${s:-?}C cpu ${c:-?}C hdd ${d}C${why:+; $why})"
+      cur=$new
+    else
+      log "pwm write $new failed"
+    fi
+  fi
+  [ "$why" != "$last_why" ] && { [ -n "$why" ] && log "fail-safe: $why" || log "all sensors back"; last_why=$why; }
+  echo "t=$(up) pwm=$cur want=$want rpm=$rpm sys=${s:-?} cpu=${c:-?} hdd=$d drives=$nd${why:+ failsafe=$(echo $why | tr ' ' _)}" > /run/fand.state.new
+  mv /run/fand.state.new /run/fand.state
+  sleep $IV
+done

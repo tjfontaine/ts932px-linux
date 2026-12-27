@@ -1,0 +1,215 @@
+From 1e74a7e81979ee94413b6753bb35eda4ee10549f Mon Sep 17 00:00:00 2001
+From: Timothy J Fontaine <tjfontaine@atxconsulting.com>
+Date: Mon, 7 Dec 2026 20:54:44 -0800
+Subject: [PATCH 11/20] arm64: dts: amazon: add QNAP TS-932PX
+
+Board file for the QNAP TS-932PX, derived from the TS-832X one:
+
+ - DS1337 RTC at 0x68 behind the PCA9543 I2C mux (TS-832X: RX8010 at
+   0x32 on the root bus),
+ - external PCIe port 0 enabled for the ASMedia PCIe switch with the
+   two RTL8125 2.5GbE NICs (r8169) and the ASMedia AHCI controller for
+   bay 5 (ahci),
+ - QTS's ramoops region at 0xb000000 reserved for pstore,
+ - the QNAP MCU on uart1, console on uart0, CPU thermal zone,
+ - a disabled node for the NAND controller.
+
+Written without access to the unit's DTB. The mux address and channel,
+which external PCIe port the switch is on, the ramoops size and the
+NAND controller's address are guesses, each marked GUESS in the file,
+to be checked against /sys/firmware/fdt from the running NAS.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/amazon/Makefile         |   1 +
+ arch/arm64/boot/dts/amazon/qnap-ts932px.dts | 169 ++++++++++++++++++++
+ 2 files changed, 170 insertions(+)
+ create mode 100644 arch/arm64/boot/dts/amazon/qnap-ts932px.dts
+
+diff --git a/arch/arm64/boot/dts/amazon/Makefile b/arch/arm64/boot/dts/amazon/Makefile
+index dd16b5874..7fef756ef 100644
+--- a/arch/arm64/boot/dts/amazon/Makefile
++++ b/arch/arm64/boot/dts/amazon/Makefile
+@@ -2,3 +2,4 @@
+ dtb-$(CONFIG_ARCH_ALPINE)	+= alpine-v2-evp.dtb
+ dtb-$(CONFIG_ARCH_ALPINE)	+= alpine-v3-evp.dtb
+ dtb-$(CONFIG_ARCH_ALPINE)	+= qnap-ts832x.dtb
++dtb-$(CONFIG_ARCH_ALPINE)	+= qnap-ts932px.dtb
+diff --git a/arch/arm64/boot/dts/amazon/qnap-ts932px.dts b/arch/arm64/boot/dts/amazon/qnap-ts932px.dts
+new file mode 100644
+index 000000000..fa5cef638
+--- /dev/null
++++ b/arch/arm64/boot/dts/amazon/qnap-ts932px.dts
+@@ -0,0 +1,169 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * QNAP TS-932PX (Annapurna Labs Alpine v2 AL-324, 4x Cortex-A57)
++ *
++ * Derived from Pierre Bourdon's QNAP TS-832X board file. Written without
++ * access to the unit's own device tree: every value marked GUESS below must
++ * be checked against the DTB U-Boot hands to QTS (/sys/firmware/fdt on the
++ * running NAS, decompiled with dtc -I dtb -O dts) before relying on it.
++ *
++ * Differences from the TS-832X:
++ *  - RTC is a DS1337 at 0x68 (TS-832X: RX8010 at 0x32);
++ *  - 2x 2.5GbE RTL8125 and an ASMedia AHCI controller (bay 5) sit behind
++ *    an ASMedia PCIe switch on an external PCIe port (driven by r8169 and
++ *    ahci, both mainline);
++ *  - the 2x 10GbE SFP+ ports are the SoC's own al_eth functions on the
++ *    internal PCIe bus (no DT node needed; board parameters come from
++ *    U-Boot's scratch registers).
++ */
++
++#include "alpine-v2.dtsi"
++
++/ {
++	model = "QNAP TS-932PX";
++	compatible = "qnap,ts-932px", "al,alpine-v2";
++
++	aliases {
++		serial0 = &uart0;
++		serial1 = &uart1;
++		rtc0 = &rtc;
++	};
++
++	chosen {
++		stdout-path = "serial0:115200n8";
++	};
++
++	/*
++	 * No /memory node: U-Boot (bootm with an FDT) fills it in, as it does
++	 * for QTS. The board has 16 GB in one SO-DIMM.
++	 */
++
++	reserved-memory {
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++
++		/* Secure monitor firmware lives in the lowest 1 MB (as TS-832X). */
++		firmware@0 {
++			reg = <0x0 0x0 0x0 0x100000>;
++			no-map;
++		};
++
++		/*
++		 * GUESS (size): QTS keeps ramoops at 0xb000000; reusing it means a
++		 * crashed boot of this kernel can be read back after the next boot
++		 * of either kernel. The size QTS uses is not known yet; 1 MB is
++		 * conservative. Check QTS's /proc/cmdline or /proc/iomem.
++		 */
++		ramoops@b000000 {
++			compatible = "ramoops";
++			reg = <0x0 0x0b000000 0x0 0x100000>;
++			record-size = <0x20000>;
++			console-size = <0x40000>;
++			pmsg-size = <0x20000>;
++			ecc-size = <16>;
++		};
++	};
++
++	thermal-zones {
++		cpu-thermal {
++			thermal-sensors = <&thermal0>;
++			polling-delay = <1000>;
++			polling-delay-passive = <250>;
++
++			trips {
++				/*
++				 * No cooling device: the fan is driven through the MCU
++				 * on ttyS1 by a userspace daemon. Power-off is not
++				 * implemented on this SoC, so a critical trip ends in
++				 * a halted (WFI) system rather than a powered-off one.
++				 */
++				cpu-crit {
++					type = "critical";
++					temperature = <105000>;
++					hysteresis = <2000>;
++				};
++			};
++		};
++	};
++};
++
++&i2c {
++	status = "okay";
++
++	/*
++	 * GUESS (address): the PCA9543 2-channel mux. 0x70 is where the
++	 * TS-832X has it; the hardware audit found a PCA9543 but did not
++	 * record its address.
++	 */
++	i2c-mux@70 {
++		compatible = "nxp,pca9543";
++		reg = <0x70>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		/*
++		 * GUESS (channel): the audit puts the DS1337 at 0x68 behind
++		 * the PCA9543, but not on which channel. If the RTC does not
++		 * probe, try channel 1, or move the node to the root bus.
++		 */
++		i2c@0 {
++			reg = <0>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			rtc: rtc@68 {
++				compatible = "dallas,ds1337";
++				reg = <0x68>;
++			};
++		};
++
++		i2c@1 {
++			reg = <1>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			/*
++			 * The bay LED expander at 0x18 is also behind this mux
++			 * (channel not recorded). No driver; left undescribed.
++			 */
++		};
++	};
++};
++
++/*
++ * GUESS (which port): the ASMedia PCIe switch, with the two RTL8125 2.5GbE
++ * NICs and the ASMedia AHCI controller (bay 5) below it, is assumed to hang
++ * off external PCIe port 0, the one Pierre Bourdon described for the
++ * TS-832X. If lspci on QTS shows them under a different root port (domain),
++ * the matching pcie@ node has to be added from the real DTB; the Alpine v2
++ * addresses of ports 1-3 are not described here because they are unknown.
++ * A USB 3 controller, if the front USB ports have one, sits here too.
++ */
++&pcie_external0 {
++	status = "okay";
++};
++
++/*
++ * GUESS (address, interrupt): the NAND controller that holds QTS's kernel and
++ * rootfs slots. Values are from the Alpine v1 memory map (QNAP TS-431P DTB);
++ * not checked for v2. Disabled: the al_nand module is only for deliberate
++ * reads of that flash; confirm reg/interrupts from the real DTB first.
++ */
++&{/soc} {
++	nand-controller@fa100000 {
++		compatible = "al,alpine-nand";
++		reg = <0x0 0xfa100000 0x0 0x202000>;
++		interrupts = <GIC_SPI 1 IRQ_TYPE_LEVEL_HIGH>;
++		status = "disabled";
++	};
++};
++
++&uart0 {
++	status = "okay";
++};
++
++/* Connected to the QNAP MCU (fan, LEDs, buttons, beeper). 115200 8N1. */
++&uart1 {
++	status = "okay";
++};
+-- 
+2.47.3
+

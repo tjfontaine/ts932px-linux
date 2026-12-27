@@ -1,0 +1,210 @@
+# promtool test rules nas-rules.test.yml   (unit tests for nas-rules.yml)
+rule_files: [nas-rules.yml]
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'ts932px_zpool_expected{pool="tank"}'
+        values: '1x30'
+      - series: 'ts932px_zpool_imported{pool="tank"}'
+        values: '0x30'
+      - series: 'ts932px_zpool_health{pool="tank",state="DEGRADED"}'
+        values: '0x5 1x20'
+      - series: 'ts932px_zpool_vdev_errors_total{pool="tank",vdev="ata-X_1-part3",type="disk",cls="normal",kind="checksum"}'
+        values: '0x10 4x20'
+      - series: 'ts932px_zfs_mounted{dataset="tank/media"}'
+        values: '0x30'
+      - series: 'ts932px_zfs_mounted{dataset="tank/shares/family"}'
+        values: '0x30'
+      - series: 'ts932px_zfs_key_loaded{dataset="tank/shares/family"}'
+        values: '0x30'
+      - series: 'ts932px_smart_pending_sectors{disk="ata-X_1",dev="sda"}'
+        values: '0x10 8x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: NasPoolNotImported
+        exp_alerts:
+          - exp_labels: {severity: critical, pool: tank}
+            exp_annotations:
+              summary: "The NAS pool tank should be imported but is not (boot import failed or the pool was exported)"
+              query: 'ts932px_zpool_import_ok{pool="tank"}'
+      - eval_time: 8m
+        alertname: NasPoolDegraded
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: NasPoolDegraded
+        exp_alerts:
+          - exp_labels: {severity: warning, pool: tank, state: DEGRADED}
+            exp_annotations:
+              summary: "NAS pool tank is DEGRADED: a disk is missing or failed; raidz2 has one failure of margin left"
+              query: 'ts932px_zpool_vdev_online{pool="tank"} == 0'
+      - eval_time: 15m
+        alertname: NasVdevErrors
+        exp_alerts:
+          - exp_labels: {severity: warning, pool: tank, vdev: ata-X_1-part3, type: disk, cls: normal, kind: checksum}
+            exp_annotations:
+              summary: "NAS disk ata-X_1-part3 had 4 checksum errors in the last hour (ZFS repaired what it could)"
+              query: 'ts932px_zpool_vdev_errors_total{vdev="ata-X_1-part3"}'
+      # a locked dataset is NasDatasetKeyNotLoaded, not also "not mounted"
+      - eval_time: 15m
+        alertname: NasDatasetNotMounted
+        exp_alerts:
+          - exp_labels: {severity: warning, dataset: tank/media}
+            exp_annotations:
+              summary: "NAS dataset tank/media is not mounted"
+              query: 'ts932px_zfs_mounted{dataset="tank/media"}'
+      - eval_time: 12m
+        alertname: NasDiskSectorsBad
+        exp_alerts:
+          - exp_labels: {severity: warning, disk: ata-X_1, dev: sda}
+            exp_annotations:
+              summary: "NAS disk ata-X_1 (sda) has pending, uncorrectable or newly reallocated sectors"
+              query: '{__name__=~"ts932px_smart_(pending_sectors|offline_uncorrectable|reallocated_sectors)",disk="ata-X_1"}'
+
+  # Apps: seafile goes unhealthy at 10m; immich stays up; samba is disabled (never alerts);
+  # seafile's nightly hook last succeeded at t=0 (stale after 36 h + 1 h).
+  - interval: 1m
+    input_series:
+      - series: 'ts932px_app_enabled{app="seafile"}'
+        values: '1x40'
+      - series: 'ts932px_app_up{app="seafile"}'
+        values: '1x10 0x30'
+      - series: 'ts932px_app_enabled{app="immich"}'
+        values: '1x40'
+      - series: 'ts932px_app_up{app="immich"}'
+        values: '1x40'
+      - series: 'ts932px_app_enabled{app="samba"}'
+        values: '0x40'
+      - series: 'ts932px_app_up{app="samba"}'
+        values: '0x40'
+      - series: 'ts932px_apps_registry_mounted'
+        values: '1x40'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: NasAppDown
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: NasAppDown
+        exp_alerts:
+          - exp_labels: {severity: warning, app: seafile}
+            exp_annotations:
+              summary: "NAS app seafile is enabled but not healthy (a container stopped or unhealthy, or its health URL does not answer)"
+              query: '{__name__=~"ts932px_app_(containers|containers_running|containers_unhealthy|health_url_ok)",app="seafile"}'
+      - eval_time: 25m
+        alertname: NasAppRegistryNotMounted
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: 'ts932px_app_nightly_expected{app="seafile"}'
+        values: '1x2400'
+      - series: 'ts932px_app_nightly_last_success_timestamp_seconds{app="seafile"}'
+        values: '0x2400'
+      - series: 'ts932px_app_nightly_expected{app="immich"}'
+        values: '0x2400'
+      - series: 'ts932px_app_nightly_last_success_timestamp_seconds{app="immich"}'
+        values: '0x2400'
+      - series: 'ts932px_app_enabled{app="seafile"}'
+        values: '1x2400'
+      # a new app: enabled only for the last 10 h, never succeeded yet -> must not fire
+      - series: 'ts932px_app_nightly_expected{app="pocket-id"}'
+        values: '1x2400'
+      - series: 'ts932px_app_nightly_last_success_timestamp_seconds{app="pocket-id"}'
+        values: '0x2400'
+      - series: 'ts932px_app_enabled{app="pocket-id"}'
+        values: '_x1740 1x600'
+    alert_rule_test:
+      - eval_time: 30h
+        alertname: NasAppNightlyFailed
+        exp_alerts: []
+      - eval_time: 39h
+        alertname: NasAppNightlyFailed
+        exp_alerts:
+          - exp_labels: {severity: warning, app: seafile}
+            exp_annotations:
+              summary: "NAS app seafile: its nightly hook (database dump or backup check) has not succeeded for over 36 h"
+              query: 'ts932px_app_nightly_last_success_timestamp_seconds{app="seafile"}'
+  # Replication and SSD wear (2026-12-13, db pool)
+  - interval: 1m
+    input_series:
+      - series: 'ts932px_repl_newest_timestamp_seconds{source="db/private/immich/postgres",target="tank/private/replica/immich-postgres"}'
+        values: '0+0x120'
+      - series: 'ts932px_repl_newest_timestamp_seconds{source="db/private/seafile/mariadb",target="tank/private/replica/seafile-mariadb"}'
+        values: '60+60x120'
+      - series: 'ts932px_repl_run_errors'
+        values: '0x10 1x80'
+      - series: 'ts932px_repl_run_timestamp_seconds'
+        values: '0x120'
+      - series: 'ts932px_smart_percent_lifetime_used{disk="ata-SSD_1",dev="sdf"}'
+        values: '9x30 85x90'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: NasReplicationStale
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: NasReplicationStale
+        exp_alerts:
+          - exp_labels: {severity: warning, source: db/private/immich/postgres, target: tank/private/replica/immich-postgres}
+            exp_annotations:
+              summary: "NAS replica tank/private/replica/immich-postgres of db/private/immich/postgres is over an hour old (runs every 15 min; is the db pool or ts-zfs-repl failing?)"
+              query: 'time() - ts932px_repl_newest_timestamp_seconds{target="tank/private/replica/immich-postgres"}'
+      - eval_time: 50m
+        alertname: NasReplicationErrors
+        exp_alerts: []
+      - eval_time: 75m
+        alertname: NasReplicationErrors
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "The NAS replication job (ts-zfs-repl) has had 1 errors per run for an hour (/var/log/ts-nas.log)"
+              query: 'ts932px_repl_last_run_ok == 0'
+      - eval_time: 80m
+        alertname: NasReplicationNotRunning
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "The NAS replication job (ts-zfs-repl, every 15 min from crond) has not run for an hour"
+              query: 'ts932px_repl_run_timestamp_seconds'
+      - eval_time: 60m
+        alertname: NasSsdWearHigh
+        exp_alerts: []
+      - eval_time: 100m
+        alertname: NasSsdWearHigh
+        exp_alerts:
+          - exp_labels: {severity: warning, disk: ata-SSD_1, dev: sdf}
+            exp_annotations:
+              summary: "NAS SSD ata-SSD_1 (sdf) has used 85% of its rated write life: plan its replacement (the db pool has no redundancy)"
+              query: 'ts932px_smart_percent_lifetime_used'
+  # NasOomKill: one OOM kill at minute 10 fires; a steady counter does not.
+  - interval: 1m
+    input_series:
+      - series: 'node_vmstat_oom_kill{job="nas",instance="127.0.0.1:19101",host="nas",stage="test"}'
+        values: '3x10 4x40'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: NasOomKill
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: NasOomKill
+        exp_alerts:
+          - exp_labels: {severity: warning, job: nas, instance: "127.0.0.1:19101", host: nas, stage: test}
+            exp_annotations:
+              summary: "The kernel OOM-killed a process on the NAS in the last 30 min (check container memory.events / docker ps for which app)"
+              query: 'increase(node_vmstat_oom_kill{job="nas"}[30m]) or max_over_time(container_memory_oom_total{host="nas"}[30m]) > 0'
+      - eval_time: 48m
+        alertname: NasOomKill
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: 'seafile_fsck_libraries_damaged'
+        values: '0x5 1x5'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: SeafileIntegrityProblem
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: SeafileIntegrityProblem
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations:
+              summary: "seaf-fsck found 1 Seafile library(ies) with missing or damaged data (log: /tank/apps/seafile/state/maint.log.jsonl on the NAS); do not run GC or --repair before looking"
+              query: 'seafile_fsck_libraries_damaged'

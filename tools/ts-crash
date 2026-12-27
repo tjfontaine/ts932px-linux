@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# ts-crash: list, fetch and summarize kdump dumps saved by the capture initramfs (kdump-save) on the
+# TS-932PX's ts-state partition. Needs our system up (a slot running; ts-state at /run/ts/state).
+#   ts-crash                 list dumps on the box
+#   ts-crash show [name]     summary of a dump (default newest): info, panic part of the crashed
+#                            kernel's log, ramoops records, and a drgn backtrace of the crashing task
+#                            (on the box, vmcore + matching vmlinux from ts-state:/debug)
+#   ts-crash fetch [name]    copy the dump (vmcore included) to /var/lib/house-agent/qnap/crash/<name>/
+# Read-only on the box except for decompressing a vmlinux into /tmp (tmpfs) for drgn.
+set -euo pipefail
+O="-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5"
+# One address per run: trying the next address after a partial stream would splice two outputs
+# (review finding 11), so pick the first that answers and use only it.
+[ -r /var/lib/house-agent/qnap/hosts.env ] && . /var/lib/house-agent/qnap/hosts.env   # NAS= ALT= (not in git)
+IP=; for ip in ${NAS:?set NAS in /var/lib/house-agent/qnap/hosts.env} ${ALT:-}; do timeout 15 ssh $O root@$ip 'uname -r' 2>/dev/null | grep -q -- '-qnap-ts932px+\{0,1\}$' && { IP=$ip; break; }; done
+[ -n "$IP" ] || { echo "our TS-932PX kernel does not answer" >&2; exit 1; }
+box() { timeout 600 ssh $O root@$IP "$@"; }
+C=/run/ts/state/crash
+cmd=${1:-list}; name=${2:-}
+[ -n "$name" ] || name=$(box "ls -d $C/crash-* 2>/dev/null | sort | tail -1 | xargs -r basename" || true)
+case $cmd in
+  list) box "ls -l $C 2>/dev/null; for d in $C/crash-*; do [ -d \$d ] && echo \"\$(basename \$d): \$(du -sh \$d | cut -f1) \$(grep -h '^vmcore_rc\|^save_seconds' \$d/info | tr '\n' ' ')\"; done" ;;
+  show)
+    [ -n "$name" ] || { echo "no dumps on the box"; exit 1; }
+    box "sh -s $C/$name" <<'EOF'
+D=$1; echo "=== $D"; cat $D/info
+echo "=== crashed kernel's log (makedumpfile --dump-dmesg), from the first Oops/panic/BUG/Kernel"
+f=$D/dmesg.txt
+if [ -s $f ]; then
+  head -1 $f
+  l=$(grep -n -m1 -E 'sysrq: Trigger a crash|Unable to handle|Internal error|Kernel panic|BUG:|soft lockup|hard LOCKUP|Watchdog detected|Oops' $f | cut -d: -f1)
+  [ -n "$l" ] && l=$(( l > 10 ? l - 10 : 1 ))   # 10 lines of context before it
+  sed -n "${l:-1},\$p" $f | head -60
+else echo "(no dmesg.txt)"; fi
+echo "=== ramoops records saved by the capture kernel (fallback)"
+for r in $D/pstore/*; do [ -e "$r" ] && echo "$(basename $r): $(wc -c < $r) bytes; $(grep -a -m1 -E 'Kernel panic|sysrq: Trigger|Internal error' $r)"; done
+echo "=== drgn: crashing task backtrace"
+U=$(sed -n 's/^capture_kernel=//p' $D/info)
+V=$(ls -t /run/ts/state/debug/vmlinux-*.xz 2>/dev/null | head -1)
+if [ -s $D/vmcore ] && [ -n "$V" ] && command -v drgn >/dev/null; then
+  xz -dc $V > /tmp/vmlinux.crash
+  drgn -c $D/vmcore -s /tmp/vmlinux.crash -q -e '
+t = prog.crashed_thread()
+print("crashed thread", t.tid, t.object.comm.string_().decode())
+print(t.stack_trace())
+' 2>&1 | head -40
+  rm -f /tmp/vmlinux.crash
+else
+  echo "(no vmcore, vmlinux or drgn: vmcore=$( [ -s $D/vmcore ] && echo yes || echo no) vmlinux=${V:-none})"
+fi
+EOF
+    ;;
+  fetch)
+    [ -n "$name" ] || { echo "no dumps on the box"; exit 1; }
+    L=/var/lib/house-agent/qnap/crash/$name; mkdir -p "$(dirname "$L")"
+    T=$(mktemp -d "$(dirname "$L")/.fetch.XXXXXX")
+    box "tar -C $C -cf - $name" | tar -C "$T" -xf - && [ -d "$T/$name" ] || { rm -rf "$T"; echo "fetch failed" >&2; exit 1; }
+    rm -rf "$L"; mv "$T/$name" "$L"; rmdir "$T"
+    ls -l "$L"; echo "fetched to $L" ;;
+  *) sed -n '2,9p' "$0"; exit 2 ;;
+esac

@@ -1,0 +1,49 @@
+#!/bin/sh
+# ts-zpool-import: bring the NAS pool(s) up at boot (run by ts-services, after ts-init loaded zfs).
+#   1. /dev/disk/by-id links (ts-diskids; the image has no udev);
+#   2. the stable hostid from ts-state;
+#   3. for each pool in ts-state's pool.expected: import from the cachefile on ts-state, else by
+#      scanning /dev/disk/by-id. Never with -f: a pool "last used by another system" stays out and
+#      the metrics/alerts say so (forcing is a decision, not a boot default);
+#   4. keys (file:// on ts-state) and mounts.
+# Result in /run/ts-nas/import (pool=<name> state=<imported|failed|missing> ...) for ts-status and
+# the metrics. No pool.expected = no pool yet: nothing to do.
+set -u
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+TS_WHO=ts-zpool-import
+. /usr/lib/ts932px/nas-lib.sh
+mkdir -p $NAS_RUN; : > $NAS_RUN/import.new
+ts-diskids links
+[ -c /dev/zfs ] || { nas_log "no /dev/zfs (zfs module not loaded)"; echo "pool=- state=failed reason=no-module" > $NAS_RUN/import; exit 1; }
+if ! nas_state_ok; then
+  nas_log "ts-state not mounted: no hostid, cachefile or keys; not importing"
+  echo "pool=- state=failed reason=no-state" > $NAS_RUN/import; exit 1
+fi
+[ -s "$NAS_EXPECTED" ] || { nas_log "no pool expected yet"; : > $NAS_RUN/import; exit 0; }
+nas_log "hostid $(nas_hostid)"
+rc=0
+while read -r pool; do
+  [ -n "$pool" ] || continue
+  t0=$(cut -d. -f1 /proc/uptime); how=
+  if zpool list -H -o name "$pool" >/dev/null 2>&1; then how=already
+  elif [ -s "$NAS_CACHE" ] && timeout 300 zpool import -N -c "$NAS_CACHE" "$pool" 2>>/var/log/ts-nas.log; then how=cachefile
+  elif timeout 300 zpool import -N -d /dev/disk/by-id -o cachefile="$NAS_CACHE" "$pool" 2>>/var/log/ts-nas.log; then how=scan
+  fi
+  if [ -z "$how" ]; then
+    why=$(zpool import -d /dev/disk/by-id 2>&1 | grep -A3 "pool: $pool" | sed -n 's/^ *\(status\|action\): //p' | head -1)
+    nas_log "pool $pool NOT imported (${why:-not found on any disk}); not forcing"
+    echo "pool=$pool state=failed reason=$(echo "${why:-not-found}" | tr ' ' '_' | cut -c1-80)" >> $NAS_RUN/import.new; rc=1; continue
+  fi
+  zpool set cachefile="$NAS_CACHE" "$pool" 2>/dev/null
+  keys=ok
+  zfs load-key -r "$pool" 2>>/var/log/ts-nas.log || true
+  for ds in $(zfs list -H -o name,keystatus -r "$pool" | awk '$2 == "unavailable" {print $1}'); do
+    keys=missing; nas_log "pool $pool: key for $ds not loaded (its datasets stay unmounted)"
+  done
+  zfs mount -a 2>>/var/log/ts-nas.log
+  h=$(zpool get -H -o value health "$pool")
+  nas_log "pool $pool imported ($how) in $(( $(cut -d. -f1 /proc/uptime) - t0 )) s, $h, keys $keys"
+  echo "pool=$pool state=imported how=$how health=$h keys=$keys" >> $NAS_RUN/import.new
+done < "$NAS_EXPECTED"
+mv -f $NAS_RUN/import.new $NAS_RUN/import
+exit $rc

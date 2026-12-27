@@ -1,0 +1,86 @@
+From c8eab9f81bd26765232d9dc991c850acdd1276d8 Mon Sep 17 00:00:00 2001
+From: Timothy J Fontaine <tjfontaine@atxconsulting.com>
+Date: Tue, 8 Dec 2026 19:45:03 -0800
+Subject: [PATCH] net: al_eth: use I/O-coherent DMA and unit snoop, as QNAP's
+ kernel does
+
+QNAP's vendor kernel treats every device on the Alpine internal PCIe bus
+as I/O coherent: at driver bind (pci-internal-alpine.c) it calls
+arch_setup_dma_ops(coherent=1), sets the unit adapter's AXI sub-master
+snoop override and enable (config 0x110 bits 0-1) and writes 0x3ff to the
+low half of config 0x220. The mainline ECAM host does none of this, so
+al_eth did non-coherent DMA against a unit that snoops; after a kexec from
+QTS the UDMA was found in ABORT (S2M PREFETCH_RING_ID) on about a third of
+boots. Do the same setup per device in al_eth_probe, before dma_set_mask.
+io_coherent=0 restores the old behaviour. Marking the whole internal bus
+dma-coherent in the DT also fixed eth1 but wedged SATA probe, so this is
+limited to al_eth.
+---
+ .../net/ethernet/amazon/al_eth/al_eth_main.c  | 44 +++++++++++++++++++
+ 1 file changed, 44 insertions(+)
+
+diff --git a/drivers/net/ethernet/amazon/al_eth/al_eth_main.c b/drivers/net/ethernet/amazon/al_eth/al_eth_main.c
+index 9e255a0d0..3e24121c4 100644
+--- a/drivers/net/ethernet/amazon/al_eth/al_eth_main.c
++++ b/drivers/net/ethernet/amazon/al_eth/al_eth_main.c
+@@ -113,6 +113,47 @@ MODULE_PARM_DESC(port_num, "eth port to use in NIC mode");
+ module_param(udma_num, int, 0);
+ MODULE_PARM_DESC(udma_num, "udma number to use in NIC mode");
+ 
++/*
++ * The Ethernet units sit on the SoC's internal PCIe bus. QNAP's vendor kernel
++ * (4.2, drivers/pci/host/pci-internal-alpine.c) treats every device there as
++ * I/O coherent: at driver bind it calls arch_setup_dma_ops(..., coherent=1),
++ * sets the unit adapter's AXI sub-master snoop override and enable (config
++ * 0x110 bits 0-1, AL_ADAPTER_SMCC) and writes 0x3ff to the low half of
++ * config 0x220 (AL_PCI_APP_CONTROL / generic control 11). The mainline ECAM
++ * host does none of this, so the driver did non-coherent DMA against a unit
++ * that snoops. After a kexec from QTS that mismatch left the UDMA in ABORT
++ * (S2M PREFETCH_RING_ID). Do the same per-device setup here, for this
++ * driver only: the whole-bus DT dma-coherent variant wedged SATA.
++ */
++static int io_coherent = 1;
++module_param(io_coherent, int, 0444);
++MODULE_PARM_DESC(io_coherent, "Use I/O-coherent DMA and unit snoop as QNAP's kernel does (default 1)");
++
++#define AL_ETH_PCI_SMCC			0x110
++#define AL_ETH_PCI_SMCC_SNOOP		0x3	/* snoop override + snoop enable */
++#define AL_ETH_PCI_APP_CONTROL		0x220
++
++static void al_eth_setup_io_coherency(struct pci_dev *pdev)
++{
++	u32 smcc, app;
++
++	pci_read_config_dword(pdev, AL_ETH_PCI_SMCC, &smcc);
++	pci_read_config_dword(pdev, AL_ETH_PCI_APP_CONTROL, &app);
++	if (!io_coherent) {
++		dev_info(&pdev->dev, "io_coherent=0: non-coherent DMA (smcc 0x%x app 0x%x)\n",
++			 smcc, app);
++		return;
++	}
++	if (pdev->bus->number == 0 && PCI_FUNC(pdev->devfn) == 0) {
++		pci_write_config_dword(pdev, AL_ETH_PCI_SMCC, smcc | AL_ETH_PCI_SMCC_SNOOP);
++		pci_write_config_dword(pdev, AL_ETH_PCI_APP_CONTROL,
++				       (app & ~0xffffu) | 0x3ff);
++	}
++	dev_assign_dma_coherent(&pdev->dev, true);
++	dev_info(&pdev->dev, "I/O-coherent DMA (smcc 0x%x->0x%x, app 0x%x->0x%x)\n",
++		 smcc, smcc | AL_ETH_PCI_SMCC_SNOOP, app, (app & ~0xffffu) | 0x3ff);
++}
++
+ 
+ #define DEFAULT_MSG_ENABLE (NETIF_MSG_DRV|NETIF_MSG_PROBE|NETIF_MSG_LINK)
+ static int debug = -1;
+@@ -5469,6 +5510,9 @@ al_eth_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
+ 		return -ENOMEM;
+ 	}
+ 
++	/* before dma_set_mask, which computes the skip-sync state */
++	al_eth_setup_io_coherency(pdev);
++
+ 	rc = dma_set_mask(&pdev->dev, DMA_BIT_MASK(40));
+ 	if (rc) {
+ 		dev_err(&pdev->dev, "dma_set_mask failed 0x%x\n", rc);
+-- 
+2.47.3
+

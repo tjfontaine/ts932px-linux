@@ -1,0 +1,75 @@
+From e094c56d3efdc7fc76f3ef53411fa01e3271436c Mon Sep 17 00:00:00 2001
+From: Timothy J Fontaine <tjfontaine@atxconsulting.com>
+Date: Mon, 7 Dec 2026 20:45:33 -0800
+Subject: [PATCH 01/20] arm64: dts: alpine-v2: make the MSI-X controller probe
+ again
+
+The al,alpine-msix driver is an IRQCHIP_DECLARE() driver, so it is only
+initialised by of_irq_init(), and of_irq_init() skips any node without
+an "interrupt-controller" property. The property was dropped from
+alpine-v2.dtsi when the binding was converted to YAML (the binding sets
+additionalProperties: false and did not list it), which silently stopped
+the MSI-X parent domain from being created on Alpine v2.
+
+Every PCIe function on the SoC's internal bus (the two AHCI controllers
+and the al_eth NICs) relies on MSI-X from this controller, so with the
+property gone they fail with "failed to request irq" / -EINVAL. This is
+the regression that showed up on QNAP TS-x32X boards when moving from
+6.0 to 6.12 (Pierre Bourdon's linux-qnap-tsx32x tree rolled back; the
+TS-431P Alpine v1 port restored the property and confirmed the fix).
+
+Restore the property in the dtsi and allow it in the binding.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../bindings/interrupt-controller/al,alpine-msix.yaml    | 6 ++++++
+ arch/arm64/boot/dts/amazon/alpine-v2.dtsi                | 9 +++++++++
+ 2 files changed, 15 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/interrupt-controller/al,alpine-msix.yaml b/Documentation/devicetree/bindings/interrupt-controller/al,alpine-msix.yaml
+index 9f1ff8ec6..13634d208 100644
+--- a/Documentation/devicetree/bindings/interrupt-controller/al,alpine-msix.yaml
++++ b/Documentation/devicetree/bindings/interrupt-controller/al,alpine-msix.yaml
+@@ -18,6 +18,11 @@ properties:
+ 
+   interrupt-parent: true
+ 
++  interrupt-controller:
++    description:
++      Not a wired interrupt controller, but needed for the driver, an
++      IRQCHIP_DECLARE() driver, to be probed by of_irq_init().
++
+   msi-controller: true
+ 
+   al,msi-base-spi:
+@@ -43,6 +48,7 @@ examples:
+         compatible = "al,alpine-msix";
+         reg = <0xfbe00000 0x100000>;
+         interrupt-parent = <&gic>;
++        interrupt-controller;
+         msi-controller;
+         al,msi-base-spi = <160>;
+         al,msi-num-spis = <160>;
+diff --git a/arch/arm64/boot/dts/amazon/alpine-v2.dtsi b/arch/arm64/boot/dts/amazon/alpine-v2.dtsi
+index f49209fdd..8313b6de6 100644
+--- a/arch/arm64/boot/dts/amazon/alpine-v2.dtsi
++++ b/arch/arm64/boot/dts/amazon/alpine-v2.dtsi
+@@ -147,6 +147,15 @@ pci@fbc00000 {
+ 		msix: msix@fbe00000 {
+ 			compatible = "al,alpine-msix";
+ 			reg = <0x0 0xfbe00000 0x0 0x100000>;
++			/*
++			 * Not an interrupt controller in the binding sense, but
++			 * IRQCHIP_DECLARE() drivers are only probed by
++			 * of_irq_init(), which skips nodes without this
++			 * property. Without it the MSI-X domain never exists
++			 * and every PCIe device behind this controller (SoC
++			 * AHCI, al_eth) fails to get its MSI-X vectors.
++			 */
++			interrupt-controller;
+ 			msi-controller;
+ 			al,msi-base-spi = <160>;
+ 			al,msi-num-spis = <160>;
+-- 
+2.47.3
+

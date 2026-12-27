@@ -1,0 +1,19 @@
+#!/bin/busybox sh
+# zfs-accel qemu init: mount the image's root.erofs under a tmpfs overlay, the payload disk at
+# /payload, and chroot into /payload/run.sh. Disks are found by their SCSI model string.
+/bin/busybox --install -s /bin
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
+root=; pay=
+for i in $(seq 1 50); do
+  for b in /sys/block/sd*; do
+    case $(cat $b/device/model 2>/dev/null) in ROOTIMG*) root=/dev/${b##*/} ;; PAYLOAD*) pay=/dev/${b##*/} ;; esac
+  done
+  [ -n "$root" ] && [ -n "$pay" ] && break; sleep 0.2
+done
+mkdir -p /ro /rw /new; mount -t erofs -o ro "$root" /ro
+mount -t tmpfs -o mode=0755 tmpfs /rw; mkdir -p /rw/u /rw/w
+mount -t overlay overlay -o lowerdir=/ro,upperdir=/rw/u,workdir=/rw/w /new
+mount -t tmpfs -o mode=0755 tmpfs /new/run; mount -t tmpfs tmpfs /new/tmp
+mkdir -p /new/payload; mount -t ext4 "$pay" /new/payload
+for m in dev proc sys; do mount --move /$m /new/$m; done
+exec chroot /new /bin/sh /payload/run.sh

@@ -1,0 +1,61 @@
+=== start 2026-12-09T11:26:03Z kernel 7.3.8-qnap-ts932px+ phase zts cpu: Features	: fp asimd aes pmull sha1 sha2 crc32 cpuid
+=== module neon loaded
+raidz impl: cycle [fastest] original scalar aarch64_neon aarch64_neonx2 
+fletcher: [fastest] scalar superscalar superscalar4 aarch64_neon 
+Permission denied the ZFS utilities must be run as root.
+--- Configuration ---
+Runfiles:        /neon/neon.run
+STF_TOOLS:       /usr/share/zfs/test-runner
+STF_SUITE:       /usr/share/zfs/zfs-tests
+STF_PATH:        /var/tmp/constrained_path.WkVFQK
+FILEDIR:         /var/tmp
+TMPDIR:          /var/tmp
+FILES:           /var/tmp/file-vdev0 /var/tmp/file-vdev1 /var/tmp/file-vdev2
+LOOPBACKS:       /dev/loop0 /dev/loop1 /dev/loop2
+DISKS:           loop0 loop1 loop2
+NUM_DISKS:       3
+FILESIZE:        4G
+ITERATIONS:      1
+TAGS:            functional
+STACK_TRACER:    no
+Keep pool(s):    rpool
+Missing util(s): zed net script which exportfs perf
+/usr/share/zfs/test-runner/bin/test-runner.py      -c "/neon/neon.run" -T "functional" -i "/usr/share/zfs/zfs-tests" -I "1"
+[2026-12-09T11:26:17.016010] Test: /usr/share/zfs/zfs-tests/tests/functional/checksum/setup (run as root) [00:01] [PASS]
+[2026-12-09T11:26:18.833036] Test: /usr/share/zfs/zfs-tests/tests/functional/checksum/run_edonr_test (run as root) [00:01] [PASS]
+[2026-12-09T11:26:55.362728] Test: /usr/share/zfs/zfs-tests/tests/functional/checksum/run_sha2_test (run as root) [00:36] [PASS]
+[2026-12-09T11:27:05.196968] Test: /usr/share/zfs/zfs-tests/tests/functional/checksum/run_skein_test (run as root) [00:09] [PASS]
+[2026-12-09T11:27:28.199540] Test: /usr/share/zfs/zfs-tests/tests/functional/checksum/run_blake3_test (run as root) [00:22] [PASS]
+[2026-12-09T11:30:20.629575] Test: /usr/share/zfs/zfs-tests/tests/functional/checksum/filetest_001_pos (run as root) [02:52] [PASS]
+[2026-12-09T11:34:54.248471] Test: /usr/share/zfs/zfs-tests/tests/functional/checksum/filetest_002_pos (run as root) [04:33] [PASS]
+[2026-12-09T11:34:57.125342] Test: /usr/share/zfs/zfs-tests/tests/functional/checksum/cleanup (run as root) [00:02] [PASS]
+[2026-12-09T11:34:59.118722] Test: /usr/share/zfs/zfs-tests/tests/functional/cli_root/zpool_scrub/setup (run as root) [00:01] [PASS]
+[2026-12-09T11:35:05.701454] Test: /usr/share/zfs/zfs-tests/tests/functional/cli_root/zpool_scrub/zpool_scrub_002_pos (run as root) [00:06] [PASS]
+[2026-12-09T11:35:07.751348] Test: /usr/share/zfs/zfs-tests/tests/functional/cli_root/zpool_scrub/zpool_scrub_003_pos (run as root) [00:02] [PASS]
+[2026-12-09T11:35:47.729097] Test: /usr/share/zfs/zfs-tests/tests/functional/cli_root/zpool_scrub/zpool_scrub_004_pos (run as root) [00:39] [PASS]
+[2026-12-09T11:35:49.746454] Test: /usr/share/zfs/zfs-tests/tests/functional/cli_root/zpool_scrub/zpool_scrub_005_pos (run as root) [00:02] [PASS]
+[2026-12-09T11:35:53.757940] Test: /usr/share/zfs/zfs-tests/tests/functional/cli_root/zpool_scrub/zpool_scrub_multiple_copies (run as root) [00:04] [PASS]
+[2026-12-09T11:36:38.619424] Test: /usr/share/zfs/zfs-tests/tests/functional/cli_root/zpool_scrub/zpool_error_scrub_001_pos (run as root) [00:44] [PASS]
+[2026-12-09T11:37:26.976528] Test: /usr/share/zfs/zfs-tests/tests/functional/cli_root/zpool_scrub/zpool_error_scrub_002_pos (run as root) [00:48] [PASS]
+[2026-12-09T11:37:28.737493] Test: /usr/share/zfs/zfs-tests/tests/functional/cli_root/zpool_scrub/cleanup (run as root) [00:01] [PASS]
+[2026-12-09T11:37:29.110464] Test: /usr/share/zfs/zfs-tests/tests/functional/raidz/setup (run as root) [00:00] [PASS]
+[2026-12-09T11:37:30.365924] Test: /usr/share/zfs/zfs-tests/tests/functional/raidz/raidz_001_neg (run as root) [00:01] [PASS]
+[2026-12-09T11:42:32.672619] Test: /usr/share/zfs/zfs-tests/tests/functional/raidz/raidz_002_pos (run as root) [05:02] [PASS]
+[2026-12-09T11:42:46.914890] Test: /usr/share/zfs/zfs-tests/tests/functional/raidz/raidz_dedup_overrun (run as root) [00:14] [PASS]
+[2026-12-09T11:42:52.229880] Test: /usr/share/zfs/zfs-tests/tests/functional/raidz/raidz_zinject (run as root) [00:05] [PASS]
+[2026-12-09T11:42:52.587875] Test: /usr/share/zfs/zfs-tests/tests/functional/raidz/cleanup (run as root) [00:00] [PASS]
+[2026-12-09T11:42:53.114418] Test: /usr/share/zfs/zfs-tests/tests/functional/redundancy/setup (run as root) [00:00] [PASS]
+[2026-12-09T11:46:06.949654] Test: /usr/share/zfs/zfs-tests/tests/functional/redundancy/redundancy_raidz (run as root) [03:13] [PASS]
+[2026-12-09T11:47:13.701627] Test: /usr/share/zfs/zfs-tests/tests/functional/redundancy/redundancy_raidz1 (run as root) [01:06] [PASS]
+[2026-12-09T11:49:19.885120] Test: /usr/share/zfs/zfs-tests/tests/functional/redundancy/redundancy_raidz2 (run as root) [02:06] [PASS]
+[2026-12-09T11:52:43.931916] Test: /usr/share/zfs/zfs-tests/tests/functional/redundancy/redundancy_raidz3 (run as root) [03:24] [PASS]
+[2026-12-09T11:52:44.483707] Test: /usr/share/zfs/zfs-tests/tests/functional/redundancy/cleanup (run as root) [00:00] [PASS]
+Results Summary
+PASS	  29
+Running Time:	00:26:29
+Percent passed:	100.0%
+Log directory:	/var/tmp/test_results/20261209T112614
+Tests with results other than PASS that are expected:
+Tests with result of PASS that are unexpected:
+Tests with results other than PASS that are unexpected:
+=== end 2026-12-09T11:52:48Z

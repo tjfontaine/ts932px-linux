@@ -1,0 +1,96 @@
+From c74b8bca2730463ef15aff50649fda66a3d54da7 Mon Sep 17 00:00:00 2001
+From: Timothy J Fontaine <tjfontaine@atxconsulting.com>
+Date: Mon, 7 Dec 2026 20:52:39 -0800
+Subject: [PATCH 08/20] net: ethernet: amazon: al_eth: fix PHY access and
+ teardown on 7.3
+
+The imported al_eth compiles unchanged on 7.3 (Pierre Bourdon's March
+2025 updates took it to the post-6.3 MDIO and NAPI APIs), but:
+
+ - Since 6.3 phylib uses separate Clause 22 and Clause 45 bus hooks and
+   returns -EOPNOTSUPP for a missing one. al_eth only set read_c45 and
+   write_c45, so PHYs on a Clause 22 bus (the 1G RGMII/SGMII ports)
+   were never found ("No PHY devices"). Add C22 wrappers; the HAL picks
+   the clause from adapter->mdio_type, so they call the same accessors
+   with no device address. Same fix as the TS-431P (Alpine v1) port.
+ - al_eth_mdiobus_teardown() called phy_device_free() after
+   mdiobus_unregister(), which already removes and puts the bus's PHY
+   devices: a use-after-free on every ifdown. Drop it and clear the
+   stale pointers.
+ - get_phy_device() returns an ERR_PTR, not NULL, on failure.
+
+ethtool_ops stay compiled out (#if 0 upstream of this port: they still
+use .get_settings/.set_settings); link state works through carrier.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../net/ethernet/amazon/al_eth/al_eth_main.c  | 30 +++++++++++++++++--
+ 1 file changed, 28 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/net/ethernet/amazon/al_eth/al_eth_main.c b/drivers/net/ethernet/amazon/al_eth/al_eth_main.c
+index 1c3941548..ad29e1a78 100644
+--- a/drivers/net/ethernet/amazon/al_eth/al_eth_main.c
++++ b/drivers/net/ethernet/amazon/al_eth/al_eth_main.c
+@@ -1954,6 +1954,16 @@ al_mdio_write_c45(struct mii_bus *bp, int mii_id, int dev, int reg, u16 val)
+ 	return rc;
+ }
+ 
++static int al_mdio_read_c22(struct mii_bus *bp, int mii_id, int reg)
++{
++	return al_mdio_read_c45(bp, mii_id, 0, reg);
++}
++
++static int al_mdio_write_c22(struct mii_bus *bp, int mii_id, int reg, u16 val)
++{
++	return al_mdio_write_c45(bp, mii_id, 0, reg, val);
++}
++
+ /**
+  * al_eth_mdiobus_teardown - mdiobus unregister
+  *
+@@ -1964,9 +1974,15 @@ static void al_eth_mdiobus_teardown(struct al_eth_adapter *adapter)
+ 	if (!adapter->mdio_bus)
+ 		return;
+ 
++	/*
++	 * mdiobus_unregister() removes and puts the PHY devices on the bus,
++	 * so the extra phy_device_free() the vendor code did here dropped a
++	 * reference that was no longer ours (use-after-free on ifdown).
++	 */
+ 	mdiobus_unregister(adapter->mdio_bus);
+ 	mdiobus_free(adapter->mdio_bus);
+-	phy_device_free(adapter->phydev);
++	adapter->mdio_bus = NULL;
++	adapter->phydev = NULL;
+ }
+ 
+ /**
+@@ -1997,6 +2013,15 @@ static int al_eth_mdiobus_setup(struct al_eth_adapter *adapter)
+ #else
+ 	adapter->mdio_bus->parent    = &adapter->pdev->dev;
+ #endif
++	/*
++	 * Since 6.3 phylib calls separate Clause 22 and Clause 45 hooks and
++	 * returns -EOPNOTSUPP for a missing one, so a C22-only bus (the 1G
++	 * RGMII/SGMII PHYs) found no PHY at all. The HAL picks the clause
++	 * from adapter->mdio_type set at init, so both pairs end up in the
++	 * same accessors; C22 has no device address.
++	 */
++	adapter->mdio_bus->read      = &al_mdio_read_c22;
++	adapter->mdio_bus->write     = &al_mdio_write_c22;
+ 	adapter->mdio_bus->read_c45  = &al_mdio_read_c45;
+ 	adapter->mdio_bus->write_c45 = &al_mdio_write_c45;
+ 
+@@ -2021,7 +2046,8 @@ static int al_eth_mdiobus_setup(struct al_eth_adapter *adapter)
+ 		}
+ 
+ 		phydev = get_phy_device(adapter->mdio_bus, adapter->phy_addr, true);
+-		if (!phydev) {
++		if (IS_ERR_OR_NULL(phydev)) {
++			phydev = NULL;
+ 			netdev_err(adapter->netdev, "%s: phy device get failed\n", __func__);
+ 			goto error;
+ 		}
+-- 
+2.47.3
+
